@@ -124,7 +124,7 @@ function fakeWallet({ installed = true } = {}) {
   };
 }
 
-function setup(saved, wallet) {
+function setup(saved, wallet, { inline = false } = {}) {
   const store = new Map(saved ? [[KEY, JSON.stringify(saved)]] : []);
   globalThis.window = globalThis;
   globalThis.document = { body: null, cookie: '' };
@@ -136,7 +136,8 @@ function setup(saved, wallet) {
     app: { name: 'Test' }, chains: [{ id: 'ao', name: 'AO' }], sources: [ctl.aoSource(wallet.api, { local: false })],
     storageKey: KEY,
   };
-  return mount(() => ctl.useWalletKit(config));
+  // `inline`: the site builds its arrays in render, as the README's quick start does.
+  return mount(() => ctl.useWalletKit(inline ? { ...config, chains: [{ id: 'ao', name: 'AO' }], hintDomains: [] } : config));
 }
 
 const draw = (kit) => ui.renderToStaticMarkup(ui.createElement(ui.WalletKit, { kit }, ui.createElement(ui.WalletButton, {})));
@@ -244,5 +245,16 @@ test('nothing remembered: Connect from the first paint', async () => {
   const html = draw(page.kit);
   assert.match(html, /Connect/);
   assert.doesNotMatch(html, /data-restoring|disabled/);
+  page.unmount();
+});
+
+test('chains and hint domains written inline every render: the restore still times out', async () => {
+  const wallet = fakeWallet();
+  const page = setup(REMEMBERED, wallet, { inline: true });
+  await settle();
+  mock.timers.tick(ctl.RESTORE_MS);
+  await settle();
+  assert.equal(page.kit.restoring, false, 'a new array each render must not restart the restore timer');
+  assert.equal(wallet.calls.restore, 1, 'and the wallet is asked once, not once per render');
   page.unmount();
 });

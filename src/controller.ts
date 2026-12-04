@@ -20,7 +20,7 @@ import type {
 export interface WalletKitConfig {
   app: AppBrand;
   chains: readonly ChainInfo[];
-  /** Create these once (module scope): a new array each render re-reads every wallet. */
+  /** Read once per set of chains: a source made anew each render is not re-read, so make them at module scope. */
   sources: readonly WalletSource[];
   /** localStorage key for what this site remembers. */
   storageKey: string;
@@ -56,8 +56,16 @@ const optionOf = (a: WalletAdapter): WalletOption => ({ chain: a.chain, id: a.id
 export function useWalletKit(config: WalletKitConfig) {
   const cfg = useRef(config);
   cfg.current = config;
-  const { storageKey, sources, chains } = config;
-  const hintDomains = useMemo(() => config.hintDomains ?? [], [config.hintDomains]);
+  const { storageKey } = config;
+  // Compared by what they say, not by identity: a site may build these inline
+  // every render, and a new array each time would restart the silent restore
+  // (and its RESTORE_MS timer) forever.
+  const chainsKey = config.chains.map((c) => `${c.id}\u0000${c.name}\u0000${c.icon ?? ''}`).join('\u0001');
+  const chains = useMemo(() => config.chains, [chainsKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const sourcesKey = config.sources.map((s) => s.chain).join('\u0001');
+  const sources = useMemo(() => config.sources, [sourcesKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const hintKey = (config.hintDomains ?? []).join('\u0001');
+  const hintDomains = useMemo(() => config.hintDomains ?? [], [hintKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const load = useCallback((): Saved => {
     try {
