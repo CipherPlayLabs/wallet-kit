@@ -53,7 +53,7 @@ const signed = await getWallet()!.signDataItem({ data: '', tags: [{ name: 'Actio
 
 If your app already has a wallet module, pass it in instead: `aoSource(myWalletModule)`. It only needs the methods `AoWalletApi` lists.
 
-Signing with the browser key needs `Buffer` in the page. Most bundlers supply it through a Node polyfill plugin, such as `vite-plugin-node-polyfills`.
+Signing with the browser key needs `@dha-team/arbundles` installed alongside the kit, and `Buffer` in the page. Most bundlers supply `Buffer` through a Node polyfill plugin, such as `vite-plugin-node-polyfills`.
 
 ## Gas
 
