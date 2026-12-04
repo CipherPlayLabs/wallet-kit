@@ -1,6 +1,7 @@
-# Publishes a GitHub release vX.Y.Z to npm through npm's trusted publishing (OIDC): no
-# token is stored here. The package's npm settings must name this repository
-# and workflow as its trusted publisher.
+# Stages a GitHub release vX.Y.Z on npm through trusted publishing (OIDC): no
+# token is stored here. The package's npm settings name this repository and
+# workflow as its trusted publisher, allowed to stage only; a maintainer then
+# approves the staged version on npmjs.com with 2FA.
 name: Publish
 on:
   release: { types: [published] }
@@ -17,4 +18,4 @@ jobs:
       - run: npm run typecheck && npm test
       - name: Tag matches package.json
         run: test "v$(node -p "require('./package.json').version")" = "${{ github.event.release.tag_name }}"
-      - run: npm publish --provenance --access public
+      - run: npm stage publish . --access public
