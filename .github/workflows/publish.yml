@@ -1,9 +1,9 @@
-# Publishes a tag vX.Y.Z to npm through npm's trusted publishing (OIDC): no
+# Publishes a GitHub release vX.Y.Z to npm through npm's trusted publishing (OIDC): no
 # token is stored here. The package's npm settings must name this repository
 # and workflow as its trusted publisher.
 name: Publish
 on:
-  push: { tags: ['v*'] }
+  release: { types: [published] }
 permissions: { contents: read, id-token: write }
 jobs:
   publish:
@@ -16,5 +16,5 @@ jobs:
       - run: npm ci
       - run: npm run typecheck && npm test
       - name: Tag matches package.json
-        run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
+        run: test "v$(node -p "require('./package.json').version")" = "${{ github.event.release.tag_name }}"
       - run: npm publish --provenance --access public
