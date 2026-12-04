@@ -105,6 +105,7 @@
 .pwk .pwk-item {
   display: flex; width: 100%; align-items: center; gap: 10px; min-height: 38px; padding: 8px 10px;
   border: 0; border-radius: 8px; background: transparent; cursor: pointer; text-align: left; font-size: 14px;
+  color: inherit; font-family: inherit; text-decoration: none; box-sizing: border-box;
 }
 .pwk .pwk-item > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .pwk .pwk-item small { color: var(--pwk-muted); font-size: 12px; }
