@@ -1,0 +1,84 @@
+/*
+  Gas in the wallet: the Network and gas dialog. Same --pwk-*
+  tokens as the wallet, so each site's own palette, radius and faces apply.
+  Numbers are mono; nothing is set under 12px.
+*/
+
+/* -- the dialog ----------------------------------------------------------- */
+.pwk.pwk-dialog.pwk-gas { width: min(440px, calc(100vw - 24px)); }
+.pwk.pwk-dialog.pwk-gas[data-wide] { width: min(720px, calc(100vw - 24px)); }
+.pwk .pwk-gas-who { color: var(--pwk-muted); font-size: 13px; align-self: center; }
+
+.pwk .pwk-gas-grid { display: grid; gap: 12px; }
+.pwk.pwk-gas[data-wide] .pwk-gas-grid { grid-template-columns: 1fr 1fr; }
+
+.pwk .pwk-gas-card {
+  display: grid; align-content: start; gap: 2px; min-width: 0; padding: 14px 16px;
+  border: 1px solid var(--pwk-border); border-radius: var(--pwk-radius); background: var(--pwk-raised);
+}
+.pwk .pwk-gas-card[data-tone="bad"] { border-color: color-mix(in srgb, var(--pwk-bad) 60%, var(--pwk-border)); }
+.pwk .pwk-gas-card h3 {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin: 0 0 8px; font-size: 14px; font-weight: 650;
+}
+.pwk .pwk-gas-card h3 small { color: var(--pwk-muted); font-size: 12px; font-weight: 500; }
+
+.pwk .pwk-gas-node { display: flex; align-items: center; gap: 8px; min-width: 0; margin-bottom: 6px; }
+.pwk .pwk-gas-node code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.pwk .pwk-gas-node i { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--pwk-muted); }
+.pwk .pwk-gas-node i[data-tone="good"] { background: var(--pwk-good); }
+
+.pwk .pwk-gas-row {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 7px 0;
+  border-top: 1px solid color-mix(in srgb, var(--pwk-border) 70%, transparent); font-size: 13px;
+}
+.pwk .pwk-gas-row > span { color: var(--pwk-muted); }
+.pwk .pwk-gas-row > strong { font-weight: 550; text-align: right; font-variant-numeric: tabular-nums; }
+.pwk :is(.pwk-gas-row > strong, .pwk-gas-pill, .pwk-gas-wallets small)[data-tone="good"] { color: var(--pwk-good); }
+.pwk :is(.pwk-gas-row > strong, .pwk-gas-pill, .pwk-gas-wallets small)[data-tone="warn"] { color: var(--pwk-warn); }
+.pwk :is(.pwk-gas-row > strong, .pwk-gas-pill, .pwk-gas-wallets small)[data-tone="bad"] { color: var(--pwk-bad); }
+
+.pwk .pwk-gas-pill {
+  padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+.pwk .pwk-gas-big { display: flex; align-items: baseline; gap: 8px; padding: 2px 0 10px; }
+.pwk .pwk-gas-big strong { font-size: 26px; font-weight: 650; line-height: 1.1; }
+.pwk .pwk-gas-big span { color: var(--pwk-muted); font-size: 13px; }
+
+/* -- top-up --------------------------------------------------------------- */
+.pwk .pwk-gas-topup { gap: 10px; }
+.pwk .pwk-gas-topup h3 { margin-bottom: 0; }
+.pwk .pwk-gas-amounts { display: grid; grid-template-columns: repeat(3, minmax(56px, auto)) 1fr; gap: 8px; }
+.pwk .pwk-gas-amounts .pwk-btn { min-height: 40px; }
+.pwk .pwk-gas-amounts .pwk-btn[aria-pressed="true"] {
+  border-color: var(--pwk-accent); background: color-mix(in srgb, var(--pwk-accent) 18%, var(--pwk-raised));
+}
+.pwk .pwk-gas-input, .pwk .pwk-gas-wallets textarea {
+  width: 100%; min-width: 0; border: 1px solid var(--pwk-border); border-radius: 10px;
+  background: var(--pwk-surface); color: var(--pwk-text); font-size: 14px;
+}
+.pwk .pwk-gas-input { min-height: 40px; padding: 0 12px; text-align: right; }
+.pwk .pwk-gas-input:focus, .pwk .pwk-gas-wallets textarea:focus { outline: none; border-color: var(--pwk-accent); }
+.pwk .pwk-gas-input[aria-invalid="true"] { border-color: var(--pwk-bad); }
+.pwk .pwk-gas-quote { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 13px; }
+.pwk .pwk-gas-quote > span { color: var(--pwk-muted); font-variant-numeric: tabular-nums; }
+.pwk .pwk-gas-quote > span[data-tone="bad"] { color: var(--pwk-bad); }
+.pwk .pwk-gas-check { display: flex; align-items: center; gap: 8px; color: var(--pwk-muted); font-size: 13px; cursor: pointer; }
+.pwk .pwk-gas-wallets { display: grid; gap: 4px; }
+.pwk .pwk-gas-wallets textarea { padding: 8px 10px; font-size: 12px; resize: vertical; }
+.pwk .pwk-gas-wallets small { color: var(--pwk-muted); font-size: 12px; }
+.pwk .pwk-gas-done {
+  padding: 10px 12px; border-radius: 10px; font-size: 13px;
+  background: color-mix(in srgb, var(--pwk-good) 14%, transparent);
+}
+.pwk .pwk-gas-topup .pwk-btn-primary { display: grid; place-items: center; width: 100%; }
+.pwk .pwk-gas-topup .pwk-btn-primary:disabled { opacity: 0.55; cursor: default; }
+
+@media (max-width: 640px) {
+  .pwk.pwk-gas[data-wide] .pwk-gas-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 520px) {
+  .pwk.pwk-dialog.pwk-gas, .pwk.pwk-dialog.pwk-gas[data-wide] { width: 100vw; }
+  .pwk .pwk-gas-who { display: none; }
+}

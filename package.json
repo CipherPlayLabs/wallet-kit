@@ -1,0 +1,42 @@
+{
+  "name": "@paralith/wallet-kit",
+  "version": "0.1.0",
+  "description": "One wallet button for AO and the chains around it: Wander, Gleam, PermawebOS, a browser key, EVM, Solana and Sui, with HyperBEAM gas built in and a menu you can extend.",
+  "license": "MIT",
+  "type": "module",
+  "repository": { "type": "git", "url": "git+https://github.com/CipherPlayLabs/wallet-kit.git" },
+  "homepage": "https://github.com/CipherPlayLabs/wallet-kit#readme",
+  "bugs": "https://github.com/CipherPlayLabs/wallet-kit/issues",
+  "keywords": ["ao", "arweave", "hyperbeam", "wallet", "wander", "gleam", "react", "connect-wallet"],
+  "sideEffects": ["*.css"],
+  "files": ["dist", "LICENSE", "README.md"],
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./gas": { "types": "./dist/gas.d.ts", "import": "./dist/gas.js" },
+    "./ao": { "types": "./dist/ao-wallet.d.ts", "import": "./dist/ao-wallet.js" },
+    "./style.css": "./dist/style.css",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsup && node scripts/css.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "prepare": "npm run build"
+  },
+  "peerDependencies": {
+    "react": "^18.2.0 || ^19.0.0",
+    "react-dom": "^18.2.0 || ^19.0.0"
+  },
+  "dependencies": {
+    "@dha-team/arbundles": "^1.0.4"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "esbuild": "^0.25.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tsup": "^8.5.0",
+    "typescript": "^5.9.3"
+  }
+}

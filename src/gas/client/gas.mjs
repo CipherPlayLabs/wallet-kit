@@ -1,0 +1,468 @@
+/**
+ * Gas: what a client needs to pay for its writes (docs/GAS_INTERFACE.md, D).
+ *
+ * Every write to a node running `gas-ledger@1.0` costs gas, paid in PUSD. A
+ * write the payer cannot cover is answered by stock `p4@1.0` with `402`,
+ * `price` and `balance`, before it is scheduled: nothing was accepted, so the
+ * same signed item may be sent again -- but only after a top-up, so a 402 is
+ * never retried blindly. Every write path turns it into `GasRequiredError`.
+ *
+ * Reads come from the device's own JSON endpoints, which cost nothing. A node
+ * without the device (or answering its HTML landing page at 200) reads as
+ * absent: no gas there, no gas UI, no error.
+ *
+ * This file is transport-free so the browser copies, the Node clients, the
+ * swarm and the MCP share ONE copy of the rules. The writes (`depositGas`,
+ * `grantGas`, `revokeGas`) take the caller's `send`.
+ *
+ * Amounts are integers in the token's base units (PUSD: 6 decimals). Never a
+ * float: an amount is a safe integer Number, a BigInt or a digit string.
+ */
+
+/** The device every read endpoint lives under. */
+export const GAS_DEVICE = '~gas-ledger@1.0';
+
+/**
+ * Most addresses one deposit can name. The desk accepts 500, but `X-Gas-For`
+ * is one tag, and an ANS-104 tag value is at most 3,072 bytes
+ * (HyperBEAM `ar.hrl` MAX_TAG_VALUE_SIZE): 69 addresses with their commas.
+ * A browser wallet can only sign ANS-104, so this is the client rule.
+ */
+export const GAS_MAX_TAG_BYTES = 3072;
+export const GAS_MAX_FOR = Math.floor((GAS_MAX_TAG_BYTES + 1) / 44);
+
+/** A price multiplier of 10,000 basis points is 1x. */
+export const GAS_BASIS_POINTS = 10_000;
+
+const ADDRESS = /^[A-Za-z0-9_-]{43}$/;
+const HTML = /^\s*(?:<!doctype\s+html|<html|<head|<body)/i;
+
+/** The node refused the write for gas: top up (or be granted gas), then send again. */
+export class GasRequiredError extends Error {
+  constructor({ price = null, balance = null, node = null, account = null, process = null, detail = '' } = {}) {
+    const need = price === null ? '' : ` It costs ${price}`;
+    const have = balance === null ? '' : `${need ? ';' : ' The'} balance is ${balance}`;
+    super(`Gas required${node ? ` on ${node}` : ''}.${need}${have}${need || have ? ' (PUSD base units).' : ''}`
+      + ' Nothing was scheduled. Deposit gas, then send it again.'
+      + (detail ? ` (${detail})` : ''));
+    this.name = 'GasRequiredError';
+    this.status = 402;
+    /** Never accepted: the item was refused before it was scheduled. */
+    this.scheduled = false;
+    this.gas = true;
+    this.price = price;
+    this.balance = balance;
+    this.node = node;
+    this.account = account;
+    this.process = process;
+  }
+}
+
+/** `err` is a gas refusal from any transport (matched by name, so bundles and copies agree). */
+export function isGasRequired(err) {
+  return Boolean(err) && (err instanceof GasRequiredError || err.name === 'GasRequiredError');
+}
+
+/** Dispatched on window once per GasRequiredError a browser write meets; the wallet opens its gas panel on it. */
+export const GAS_REQUIRED_EVENT = 'paralith:gas-required';
+/** Dispatched on window after a gas deposit lands, so every gas reading refreshes. */
+export const GAS_CHANGED_EVENT = 'paralith:gas-changed';
+
+const announced = new WeakSet();
+
+/** Dispatch GAS_REQUIRED_EVENT for `err` once (a no-op outside a browser); returns `err`. */
+export function announceGasRequired(err) {
+  if (isGasRequired(err) && !announced.has(err) && typeof globalThis.dispatchEvent === 'function'
+    && typeof globalThis.CustomEvent === 'function') {
+    announced.add(err);
+    globalThis.dispatchEvent(new CustomEvent(GAS_REQUIRED_EVENT, { detail: err }));
+  }
+  return err;
+}
+
+/** `res` (a fetch Response or `{ status }`) is p4's refusal for gas. */
+export function isGasRefusal(res) {
+  return res?.status === 402;
+}
+
+function header(headers, name) {
+  if (!headers) return null;
+  if (typeof headers.get === 'function') return headers.get(name);
+  return headers[name] ?? headers[name.toLowerCase()] ?? null;
+}
+
+/** A signed integer from a number, BigInt or digit string; null when it is not one. */
+export function gasInt(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null;
+  if (typeof value === 'bigint') {
+    return value <= BigInt(Number.MAX_SAFE_INTEGER) && value >= -BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null;
+  }
+  const text = String(value ?? '').trim().replace(/^"(.*)"$/, '$1');
+  if (!/^-?\d+$/.test(text)) return null;
+  const n = Number(text);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+/**
+ * The `GasRequiredError` for a 402, or null for anything else. `price` and
+ * `balance` come from p4's headers, else from a JSON body; `body` is the text
+ * already read (a Buffer or string), since a fetch body can be read once.
+ */
+export function parseGasRequired(res, { node = null, account = null, process = null, body = null } = {}) {
+  if (!isGasRefusal(res)) return null;
+  let price = gasInt(header(res.headers, 'price'));
+  let balance = gasInt(header(res.headers, 'balance'));
+  const text = body === null || body === undefined ? (typeof res.body === 'string' || res.body instanceof Uint8Array ? res.body : '') : body;
+  const str = typeof text === 'string' ? text : new TextDecoder().decode(text);
+  if ((price === null || balance === null) && /^\s*\{/.test(str)) {
+    try {
+      const json = JSON.parse(str);
+      if (price === null) price = gasInt(json?.price);
+      if (balance === null) balance = gasInt(json?.balance);
+    } catch { /* the headers are the contract; a body is a bonus */ }
+  }
+  const detail = HTML.test(str) ? '' : str.trim().slice(0, 120);
+  return new GasRequiredError({ price, balance, node, account, process, detail: detail === 'Insufficient funds' ? '' : detail });
+}
+
+/** As `parseGasRequired`, reading a fetch Response's body. */
+export async function gasRequiredFrom(res, context = {}) {
+  if (!isGasRefusal(res)) return null;
+  let body = '';
+  try { body = await res.text(); } catch { /* the headers carry the numbers */ }
+  return parseGasRequired(res, { ...context, body });
+}
+
+const cleanNode = (node) => String(node ?? '').trim().replace(/\/+$/, '');
+
+// ---------------------------------------------------------------------------
+// Reads: the device's JSON endpoints.
+
+/** A strict gas read got an answer that is neither gas nor "no gas here" (see `readGas`). */
+export class GasReadError extends Error {
+  constructor(message, status = null) {
+    super(message);
+    this.name = 'GasReadError';
+    this.status = status;
+  }
+}
+
+/**
+ * GET one gas endpoint. null when the node has no gas: anything but a 2xx
+ * JSON object (404, the HTML landing page at 200, a device error). A request
+ * that never got a response still throws.
+ *
+ * `strict: true` is for a caller that acts on null as "zero" (the swarm
+ * funder pays for it): only 404, an empty body or the HTML landing page at
+ * 200 read as absent, and anything else -- a 5xx, junk at 200 -- throws
+ * `GasReadError`.
+ */
+async function readGas(node, path, { fetch: fetchImpl = globalThis.fetch, signal, strict = false } = {}) {
+  const res = await fetchImpl(`${cleanNode(node)}/${GAS_DEVICE}/${path}`, {
+    headers: { accept: 'application/json' }, ...(signal ? { signal } : {}),
+  });
+  const failed = (why) => {
+    if (strict) throw new GasReadError(`${cleanNode(node)}/${GAS_DEVICE}/${path}: ${why}`, res.status ?? null);
+    return null;
+  };
+  if (!res.ok) {
+    try { await res.arrayBuffer?.(); } catch { /* nothing to release */ }
+    return res.status === 404 ? null : failed(`HTTP ${res.status}`);
+  }
+  const text = (await res.text()).trim();
+  if (!text || HTML.test(text)) return null;
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return failed('not JSON');
+  }
+  return value && typeof value === 'object' ? value : failed('not a JSON object');
+}
+
+/** `{ account, balances, welcome, grants-received, today, mode, prices-version }`, or null. */
+export function readGasAccount(node, address, options = {}) {
+  if (!ADDRESS.test(String(address ?? ''))) throw new Error(`Not an address: ${address}`);
+  return readGas(node, `account?account=${encodeURIComponent(address)}`, options);
+}
+
+/** `{ node, pool, welcome-issued, matched-total, burn-24h, mode }`, or null. */
+export function readGasPool(node, options = {}) {
+  return readGas(node, 'pool', options);
+}
+
+/**
+ * The price table in force, plus `desk` and `refreshed-at`, or null. The
+ * device answers `{ prices, desk, refreshed-at }` (gas-ledger@1.0 spec 7);
+ * callers read the table's own fields (`pay-order`, `tokens`) at the top, so
+ * it is flattened here. No table yet (`prices: null`) is null.
+ */
+export async function readGasPrices(node, options = {}) {
+  const value = await readGas(node, 'prices', options);
+  if (!value || !Object.hasOwn(value, 'prices')) return value;
+  if (!value.prices || typeof value.prices !== 'object') return null;
+  return { ...value.prices, desk: value.desk ?? null, 'refreshed-at': value['refreshed-at'] ?? null };
+}
+
+// ---------------------------------------------------------------------------
+// Where the desk is: the live graph (`processes.gasDesks`, graph-sync.mjs).
+
+let registeredGraph = null;
+
+/** The live graph `gasDeskFor` reads by default (the app's graph.json). */
+export function setGasGraph(graph) {
+  registeredGraph = graph ?? null;
+}
+
+/** Every `{ name, id, node }` desk a graph names (app shape or resolved live graph). */
+export function gasDesksOf(graph) {
+  const rows = graph?.processes?.gasDesks ?? graph?.gasDesks;
+  if (!Array.isArray(rows)) return [];
+  return rows.filter((row) => row && ADDRESS.test(String(row.id ?? '')));
+}
+
+/**
+ * The gas desk process on `node` (its URL or its name in infra/nodes), or
+ * null when gas is not live there.
+ */
+export function gasDeskFor(node, graph = registeredGraph) {
+  const want = cleanNode(node).toLowerCase();
+  if (!want) return null;
+  const row = gasDesksOf(graph).find((desk) => cleanNode(desk.node).toLowerCase() === want
+    || String(desk.name ?? '').toLowerCase() === want);
+  return row ? row.id : null;
+}
+
+// ---------------------------------------------------------------------------
+// Prices and what a balance buys.
+
+/** PUSD units one write to `process` costs (class `write` x the process multiplier). */
+export function writePrice(prices, { process = null, kind = 'write' } = {}) {
+  const base = gasInt(prices?.classes?.[kind]);
+  if (base === null || base < 0) return null;
+  const bp = gasInt(process ? prices?.processes?.[process] : null) ?? GAS_BASIS_POINTS;
+  return Math.ceil((base * bp) / GAS_BASIS_POINTS);
+}
+
+/** `pusdUnits` in `token`'s units: `ceil(pusd * num / den)` (the table's rate). */
+export function inToken(prices, token, pusdUnits) {
+  const rate = prices?.tokens?.[token]?.rate;
+  const num = gasInt(Array.isArray(rate) ? rate[0] : 1) ?? 1;
+  const den = gasInt(Array.isArray(rate) ? rate[1] : 1) ?? 1;
+  if (num <= 0 || den <= 0) return null;
+  return Math.ceil((pusdUnits * num) / den);
+}
+
+const left = (grant) => {
+  const explicit = gasInt(grant?.left ?? grant?.remaining ?? grant?.balance);
+  if (explicit !== null) return explicit;
+  const limit = gasInt(grant?.limit);
+  return limit === null ? 0 : limit - (gasInt(grant?.spent ?? grant?.used) ?? 0);
+};
+
+/**
+ * What an account's gas buys, in writes to `process`:
+ * `{ price, own, grants, welcome, total }`. `own` counts each token in
+ * `pay-order` separately (a charge comes whole from one token), `grants` the
+ * unexpired grants' remaining limits in PUSD units, `welcome` the welcome
+ * writes left. Infinity when writes are free (`mode: off`, or price 0); null
+ * with no account or no prices (gas is not live there).
+ */
+export function gasActions(account, prices, { process = null, now = Date.now() } = {}) {
+  if (!account || !prices) return null;
+  const price = writePrice(prices, { process });
+  if (price === null) return null;
+  if (price === 0 || account.mode === 'off') {
+    return { price, own: Infinity, grants: Infinity, welcome: Infinity, total: Infinity };
+  }
+  const order = Array.isArray(prices['pay-order']) ? prices['pay-order'] : Object.keys(prices.tokens ?? {});
+  let own = 0;
+  for (const token of order) {
+    const each = inToken(prices, token, price);
+    const balance = gasInt(account.balances?.[token]?.balance) ?? 0;
+    if (each && balance > 0) own += Math.floor(balance / each);
+  }
+  let grantUnits = 0;
+  for (const grant of Array.isArray(account['grants-received']) ? account['grants-received'] : []) {
+    const expires = gasInt(grant?.expires);
+    if (expires !== null && expires > 0 && (expires < 1e12 ? expires * 1000 : expires) <= now) continue;
+    grantUnits += Math.max(0, left(grant));
+  }
+  const grants = Math.floor(grantUnits / price);
+  const welcome = Math.max(0, gasInt(account.welcome?.left) ?? 0);
+  return { price, own, grants, welcome, total: own + grants + welcome };
+}
+
+/** Writes left for `account` at `prices` (own + grants + welcome); see `gasActions`. */
+export function actionsLeft(account, prices, options = {}) {
+  return gasActions(account, prices, options)?.total ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Writes: tags, validation, and the messages.
+
+/** An amount in base units as a positive decimal string, or a thrown reason. */
+export function gasAmount(value, what = 'amount') {
+  let text;
+  if (typeof value === 'bigint') text = value.toString();
+  else if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value)) throw new Error(`${what} must be a whole number of base units`);
+    text = String(value);
+  } else text = String(value ?? '').trim();
+  if (!/^\d+$/.test(text)) throw new Error(`${what} must be a whole number of base units`);
+  if (/^0\d/.test(text)) throw new Error(`${what} must be written without leading zeros`);
+  if (BigInt(text) <= 0n) throw new Error(`${what} must be positive`);
+  if (BigInt(text) > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error(`${what} is out of range`);
+  return text;
+}
+
+/**
+ * The desk's split of `amount` over `count` wallets (GAS_INTERFACE C): equal
+ * shares, the remainder to the first. BigInt, so the sum is exact.
+ */
+export function splitGas(amount, count) {
+  const total = BigInt(gasAmount(amount));
+  const n = BigInt(count);
+  if (n <= 0n) throw new Error('splitGas needs at least one wallet');
+  const share = total / n;
+  const out = Array.from({ length: Number(n) }, () => share);
+  out[0] += total - share * n;
+  return out;
+}
+
+/**
+ * The PUSD `Transfer` tags that deposit `amount` with the desk:
+ * - no `forWallets`, no `pool`: credits the sender;
+ * - `forWallets` (1..GAS_MAX_FOR addresses): split equally, remainder to the
+ *   first, or exactly by `amounts` (one per wallet, summing to `amount`);
+ * - `pool: true`: the node's sponsor pool.
+ * `minShare` (the table's `min-share` in this token's units, see
+ * `gasMinShare`): every wallet's share, or a deposit for yourself, must reach it.
+ * Throws on anything the desk would refund.
+ */
+export function gasDepositTags({ desk, amount, forWallets = null, amounts = null, pool = false, minShare = null }) {
+  if (!ADDRESS.test(String(desk ?? ''))) throw new Error('No gas desk to pay: gas is not live on this node');
+  const quantity = gasAmount(amount);
+  const tags = [
+    { name: 'Action', value: 'Transfer' },
+    { name: 'Recipient', value: desk },
+    { name: 'Quantity', value: quantity },
+  ];
+  const wallets = forWallets === null || forWallets === undefined ? null : [...forWallets];
+  if (pool && wallets) throw new Error('A deposit goes to the pool or to wallets, not both');
+  if (amounts !== null && amounts !== undefined && !wallets) throw new Error('amounts needs forWallets');
+  if (pool) {
+    tags.push({ name: 'X-Gas-Pool', value: '1' });
+    return tags;
+  }
+  const floor = minShare === null || minShare === undefined ? 1n : BigInt(gasAmount(minShare, 'minShare'));
+  const short = (value) => BigInt(value) < floor;
+  if (!wallets) {
+    if (short(quantity)) throw new Error(`A deposit must be at least ${floor} units`);
+    return tags;
+  }
+  if (wallets.length === 0) throw new Error('forWallets is empty');
+  if (wallets.length > GAS_MAX_FOR) throw new Error(`At most ${GAS_MAX_FOR} wallets per deposit`);
+  const seen = new Set();
+  for (const address of wallets) {
+    if (!ADDRESS.test(String(address))) throw new Error(`Not an address: ${address}`);
+    if (seen.has(address)) throw new Error(`${address} is named twice`);
+    seen.add(address);
+  }
+  if (BigInt(quantity) < BigInt(wallets.length)) throw new Error('amount is less than one unit per wallet');
+  if ((amounts === null || amounts === undefined) && short(BigInt(quantity) / BigInt(wallets.length))) {
+    throw new Error(`Every share must be at least ${floor} units: deposit at least ${floor * BigInt(wallets.length)}`);
+  }
+  tags.push({ name: 'X-Gas-For', value: wallets.join(',') });
+  if (amounts !== null && amounts !== undefined) {
+    if (!Array.isArray(amounts) || amounts.length !== wallets.length) {
+      throw new Error('amounts must list one amount per wallet');
+    }
+    const each = amounts.map((value, i) => gasAmount(value, `amounts[${i}]`));
+    const sum = each.reduce((total, value) => total + BigInt(value), 0n);
+    if (sum !== BigInt(quantity)) throw new Error(`amounts sum to ${sum}, not ${quantity}`);
+    if (each.some(short)) throw new Error(`Every share must be at least ${floor} units`);
+    const value = each.join(',');
+    if (value.length > GAS_MAX_TAG_BYTES) throw new Error('amounts is too long for one tag');
+    tags.push({ name: 'X-Gas-For-Amounts', value });
+  }
+  return tags;
+}
+
+/**
+ * The table's `min-share` (PUSD units) in `token`'s units, rounded up by the
+ * token's `rate` as the desk does; null when the table names none.
+ */
+export function gasMinShare(table, token) {
+  const pusd = table?.['min-share'];
+  if (pusd === null || pusd === undefined) return null;
+  const rate = table?.tokens?.[token]?.rate;
+  const [num, den] = Array.isArray(rate) && rate.length === 2 ? rate.map((v) => BigInt(v)) : [1n, 1n];
+  return ((BigInt(gasAmount(pusd, 'min-share')) * num + den - 1n) / den).toString();
+}
+
+/** `Gas.Grant` tags: `grantee` may spend up to `limit` of the signer's gas, until `expires` (ms). */
+export function gasGrantTags({ grantee, limit, expires = null, token = null }) {
+  if (!ADDRESS.test(String(grantee ?? ''))) throw new Error(`Not an address: ${grantee}`);
+  const tags = [
+    { name: 'Action', value: 'Gas.Grant' },
+    { name: 'Grantee', value: grantee },
+    { name: 'Limit', value: gasAmount(limit, 'limit') },
+  ];
+  if (expires !== null && expires !== undefined) tags.push({ name: 'Expires', value: gasAmount(expires, 'expires') });
+  if (token !== null && token !== undefined) {
+    if (!ADDRESS.test(String(token))) throw new Error(`Not a token process: ${token}`);
+    tags.push({ name: 'Token', value: token });
+  }
+  return tags;
+}
+
+/** `Gas.Revoke` tags. */
+export function gasRevokeTags({ grantee }) {
+  if (!ADDRESS.test(String(grantee ?? ''))) throw new Error(`Not an address: ${grantee}`);
+  return [{ name: 'Action', value: 'Gas.Revoke' }, { name: 'Grantee', value: grantee }];
+}
+
+function deskOf({ node, desk, graph }) {
+  const id = desk ?? gasDeskFor(node, graph ?? registeredGraph);
+  if (!ADDRESS.test(String(id ?? ''))) throw new Error(`Gas is not live on ${cleanNode(node) || 'this node'}`);
+  return id;
+}
+
+/**
+ * Deposit gas: a PUSD `Transfer` to the desk on `node` (see `gasDepositTags`).
+ * The token is the table's first `pay-order` entry unless `token` is given;
+ * a desk the node itself does not name is refused, so a stale graph never pays
+ * the wrong process. `send({ process, node, tags })` signs and sends it, and
+ * what it returns is returned (the transfer's reply).
+ */
+export async function depositGas({
+  node, amount, forWallets = null, amounts = null, pool = false,
+  desk = null, token = null, prices = null, graph = null, send, fetch: fetchImpl,
+}) {
+  if (typeof send !== 'function') throw new Error('depositGas needs a send');
+  const to = deskOf({ node, desk, graph });
+  const table = prices ?? await readGasPrices(node, fetchImpl ? { fetch: fetchImpl } : {});
+  if (!table) throw new Error(`Gas is not live on ${cleanNode(node)}`);
+  if (table.desk && table.desk !== to) {
+    throw new Error(`${cleanNode(node)} charges against desk ${table.desk}, not ${to}: refresh the graph`);
+  }
+  const pay = token ?? (Array.isArray(table['pay-order']) ? table['pay-order'][0] : null);
+  if (!ADDRESS.test(String(pay ?? '')) || !table.tokens?.[pay]) {
+    throw new Error(`${pay ?? 'No token'} is not a gas token on ${cleanNode(node)}`);
+  }
+  const tags = gasDepositTags({ desk: to, amount, forWallets, amounts, pool, minShare: gasMinShare(table, pay) });
+  return send({ process: pay, node: cleanNode(node), tags });
+}
+
+/** Let `grantee` spend up to `limit` of the signer's gas on `node`. */
+export async function grantGas({ node, grantee, limit, expires = null, token = null, desk = null, graph = null, send }) {
+  if (typeof send !== 'function') throw new Error('grantGas needs a send');
+  return send({ process: deskOf({ node, desk, graph }), node: cleanNode(node), tags: gasGrantTags({ grantee, limit, expires, token }) });
+}
+
+/** Withdraw a grant made with `grantGas`. */
+export async function revokeGas({ node, grantee, desk = null, graph = null, send }) {
+  if (typeof send !== 'function') throw new Error('revokeGas needs a send');
+  return send({ process: deskOf({ node, desk, graph }), node: cleanNode(node), tags: gasRevokeTags({ grantee }) });
+}

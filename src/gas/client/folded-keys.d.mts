@@ -1,0 +1,21 @@
+export function foldedKey(prefix: string, address: string, buckets: number): string;
+export const TOKEN_BUCKETS: number;
+export function tokenBalanceKey(address: string): string;
+export interface FoldGeometry { n0: number; level: number; split: number }
+export const FOLDS_KEY: string;
+export function foldHash(address: string): number;
+export function foldGeometry(raw: unknown, prefix?: string): FoldGeometry;
+export function foldedBucket(address: string, geometry?: FoldGeometry): number;
+export function vaultBalanceKey(address: string, geometry?: FoldGeometry): string;
+export function pairBalanceKey(address: string, geometry?: FoldGeometry): string;
+export function pairFillsKey(address: string, geometry?: FoldGeometry): string;
+export function readFolded(read: (key: string) => Promise<unknown>, prefix: string, address: string): Promise<unknown>;
+export function bucketObject(raw: unknown): Record<string, unknown> | null;
+export function bucketEntry(raw: unknown, address: string): unknown;
+export function tokenAtomsFrom(raw: unknown, address: string): string | null;
+export const FOLDS_KEY: string;
+export function foldHash(address: string): number;
+export function foldedBucket(address: string, geometry: { n0: number; level: number; split: number }): number;
+export function tokenGeometry(raw: unknown): { n0: number; level: number; split: number } | null;
+export function tokenBucketKey(address: string, bucketsRaw: unknown): string;
+export function readTokenAtoms(read: (key: string) => unknown | Promise<unknown>, address: string): Promise<string | null>;
