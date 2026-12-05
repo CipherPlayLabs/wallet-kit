@@ -18,7 +18,16 @@ export class GasRequiredError extends Error {
   constructor(fields?: {
     price?: number | null; balance?: number | null; node?: string | null;
     account?: string | null; process?: string | null; detail?: string;
+    limit?: number | null; estimate?: number | null; held?: number | null; unpayable?: string[];
   });
+  /** PUSD base units the write's whole chain needed held (`Gas-Limit`). */
+  readonly limit: number | null;
+  /** The node's estimate for the chain. */
+  readonly estimate: number | null;
+  /** What the account's chains in flight already hold. */
+  readonly held: number | null;
+  /** Nodes the chain reaches that do not take this gas. */
+  readonly unpayable: string[];
   readonly status: 402;
   readonly scheduled: false;
   readonly gas: true;
@@ -97,6 +106,20 @@ export class GasReadError extends Error {
 export function readGasAccount(node: string, address: string, options?: ReadOptions): Promise<GasAccount | null>;
 export function readGasPool(node: string, options?: ReadOptions): Promise<GasPool | null>;
 export function readGasPrices(node: string, options?: ReadOptions): Promise<GasPrices | null>;
+export type GasEstimate = {
+  process: string; action: string; price: number; estimate: number;
+  nodes: string[]; unpayable: string[]; mode: 'off' | 'shadow' | 'enforce';
+};
+export function readGasEstimate(node: string, process: string, action?: string | null, options?: ReadOptions): Promise<GasEstimate | null>;
+export const GAS_LIMIT_MARGIN: number;
+export function gasLimit(estimate: number, price?: number, margin?: number): number;
+export function gasSpendable(
+  account: GasAccount | null | undefined, prices: GasPrices | null | undefined,
+  options?: { process?: string | null; now?: number },
+): number | null;
+export function prepareGasLimit(args: {
+  node: string; process: string; action?: string | null; account?: string | null; margin?: number;
+} & ReadOptions): Promise<Tag | null>;
 
 export type GasDesk = { name: string; id: string; node: string };
 export function setGasGraph(graph: unknown): void;
@@ -105,7 +128,7 @@ export function gasDeskFor(node: string, graph?: unknown): string | null;
 
 export function writePrice(prices: GasPrices | null | undefined, options?: { process?: string | null; kind?: string }): number | null;
 export function inToken(prices: GasPrices | null | undefined, token: string, pusdUnits: number): number | null;
-export type GasActions = { price: number; own: number; grants: number; welcome: number; total: number };
+export type GasActions = { price: number; own: number; grants: number; welcome: number; held: number; total: number };
 export function gasActions(
   account: GasAccount | null | undefined, prices: GasPrices | null | undefined,
   options?: { process?: string | null; now?: number },
