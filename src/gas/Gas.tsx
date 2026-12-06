@@ -24,22 +24,35 @@ import { classify, messageOf, short } from '../errors';
 import { useWalletExtension } from '../extensions';
 import { AppLogo, Glyph, themeStyle, useOptionalWallet } from '../ui';
 import { GasMenuContext, type GasMenu, type GasSummary } from './context';
+import { LanesCard, flowLabel, useLanes, type Lanes, type LanesConfig } from './lanes';
+import { createLanes } from '../lanes';
 
 export { useGasMenu, type GasMenu, type GasSummary } from './context';
+export type { Ledger, LanesConfig } from './lanes';
 
 export interface GasConfig {
   /** The node this site writes to. */
   node: string;
   /** The gas desk process on a node, or null where that node has none. Default: whatever the node itself reports. */
   desk?(node: string): string | null;
-  /** Sign and send a deposit of `amount` pay-token units to the desk on `node`, split across `forWallets` when given. */
-  deposit(node: string, amount: bigint, forWallets?: string[]): Promise<unknown>;
+  /**
+   * Sign and send a deposit of `amount` pay-token units to the desk on `node`,
+   * split across `forWallets` when given. Default: the kit signs it with the
+   * connected AO wallet and sends it to `node` itself.
+   */
+  deposit?(node: string, amount: bigint, forWallets?: string[]): Promise<unknown>;
   /** The process this wallet's writes go to, for its price multiplier. */
   processFor?(address: string): string | null;
   /** Where to get the pay token. */
   fundUrl?: string;
   /** The kit chain whose account pays. */
   chain?: string;
+  /**
+   * The gas token's other ledgers. With them the menu shows the wallet's
+   * balance on each, and a top-up the gas ledger cannot cover moves it over
+   * first (through a ledger both ends accept where it must).
+   */
+  lanes?: LanesConfig;
 }
 
 export interface GasProps extends GasConfig { children?: ReactNode }
@@ -127,7 +140,12 @@ function useGasRead(desk: GasConfig['desk'], node: string, address: string | nul
   return { read, error, reload: load };
 }
 
-export function Gas({ node: siteNode, desk, deposit, processFor, fundUrl, chain = 'ao', children }: GasProps) {
+/** The kit's own deposit: signed by the connected AO wallet, sent to the node it pays. */
+const kitDeposit = (node: string, amount: bigint, forWallets?: string[]) =>
+  createLanes({ ledgers: [] }).deposit({ node, amount, forWallets });
+
+export function Gas({ node: siteNode, desk, deposit: siteDeposit, processFor, fundUrl, chain = 'ao', lanes: lanesConfig, children }: GasProps) {
+  const deposit = siteDeposit ?? kitDeposit;
   const kit = useOptionalWallet();
   const address = kit?.account(chain)?.address ?? null;
   const node = clean(siteNode);
@@ -136,6 +154,10 @@ export function Gas({ node: siteNode, desk, deposit, processFor, fundUrl, chain 
   const siteProcess = address ? processFor?.(address) ?? null : null;
 
   const site = useGasRead(desk, node, address, SUMMARY_MS, Boolean(address));
+  const payId = site.read?.prices?.['pay-order']?.[0] ?? null;
+  const token = site.read?.prices ? payToken(site.read.prices) : null;
+  const nodes = useMemo(() => [node], [node]);
+  const lanes = useLanes({ config: lanesConfig, address, nodes, watch: open, deposit: siteDeposit });
   const summary: GasSummary | null = address ? (() => {
     const actions = actionsOf(site.read, siteProcess);
     return { host: hostOf(node), mode: modeOf(site.read), actions, low: actions !== null && actions <= LOW };
@@ -156,16 +178,28 @@ export function Gas({ node: siteNode, desk, deposit, processFor, fundUrl, chain 
   }, [node]);
   useEffect(() => { if (!address) setOpen(false); }, [address]);
 
+  const lanesNow = useRef({ lanes, payId });
+  lanesNow.current = { lanes, payId };
   const menu = useMemo<GasMenu>(() => ({
     summary,
     open: () => { setFocus(null); setOpen(true); },
+    move: (from, quantity) => {
+      const { lanes: l, payId: to } = lanesNow.current;
+      if (!l || !to || from === to) return false;
+      const started = l.moveAll(from, to, quantity);
+      setFocus(null);
+      setOpen(true);
+      return started;
+    },
   }), [summary?.host, summary?.mode, summary?.actions, summary?.low]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const moving = flowLabel(lanes);
   useWalletExtension('gas', address ? {
     items: [{
       id: 'gas', label: 'Gas', icon: Glyph.bolt, order: 100, run: menu.open,
-      detail: gasLabel(summary), tone: summary?.actions === 0 ? 'bad' : summary?.low ? 'warn' : undefined,
-    }],
+      detail: moving?.text ?? gasLabel(summary),
+      tone: moving ? moving.tone : summary?.actions === 0 ? 'bad' : summary?.low ? 'warn' : undefined,
+    }, ...laneRows(lanes, payId, token?.decimals ?? 6, token?.symbol ?? 'PUSD', menu.open)],
   } : null);
 
   const close = () => { setOpen(false); setFocus(null); };
@@ -178,6 +212,7 @@ export function Gas({ node: siteNode, desk, deposit, processFor, fundUrl, chain 
         <GasDialog
           open={open && Boolean(address)} onClose={close} theme={kit.app.theme} logo={kit.app.logo} appName={kit.app.name}
           desk={desk} node={target} address={address} required={Boolean(focus?.required)}
+          lanes={target === node ? lanes : null}
           need={focus?.need ?? null} unpayable={focus?.unpayable ?? []}
           process={focus?.process ?? siteProcess} deposit={deposit} fundUrl={fundUrl}
           onConnect={() => kit.open(chain)}
@@ -187,6 +222,21 @@ export function Gas({ node: siteNode, desk, deposit, processFor, fundUrl, chain 
   );
 }
 
+/** One menu row per ledger: what the wallet holds there, and a move to the gas ledger from each other one. */
+function laneRows(lanes: Lanes | null, to: string | null, decimals: number, symbol: string, open: () => void) {
+  if (!lanes) return [];
+  return lanes.config.ledgers.map((l, i) => {
+    const atoms = lanes.held[l.id];
+    const amount = atoms === undefined ? '…' : atoms === null ? '—' : formatUnits(atoms, decimals, 2);
+    const away = Boolean(to && l.id !== to && atoms && atoms > 0n && !lanes.flow);
+    return {
+      id: `gas-lane-${l.id}`, label: `${symbol} ${l.name}`, order: 101 + i,
+      detail: away ? `${amount} · Move here` : amount,
+      run: () => { if (away && to) lanes.moveAll(l.id, to); open(); },
+    };
+  });
+}
+
 /** The menu's one-line gas status: actions left where the node charges, else what it asks. */
 function gasLabel(summary: GasSummary | null): string {
   if (!summary || summary.mode === null) return '…';
@@ -194,11 +244,12 @@ function gasLabel(summary: GasSummary | null): string {
   return summary.mode === 'shadow' ? 'Not charged' : 'Free';
 }
 
-function GasDialog({ open, onClose, theme, logo, appName, desk, node, address, required, need, unpayable, process, deposit, fundUrl, onConnect }: {
+function GasDialog({ open, onClose, theme, logo, appName, desk, node, address, required, need, unpayable, process, deposit, fundUrl, onConnect, lanes }: {
   open: boolean; onClose(): void; theme?: Parameters<typeof themeStyle>[0]; logo?: ReactNode | string; appName: string;
+  lanes: Lanes | null;
   desk: GasConfig['desk']; node: string; address: string | null; required: boolean; process: string | null;
   need: number | null; unpayable: string[];
-  deposit: GasProps['deposit']; fundUrl?: string; onConnect(): void;
+  deposit: NonNullable<GasProps['deposit']>; fundUrl?: string; onConnect(): void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -225,6 +276,10 @@ function GasDialog({ open, onClose, theme, logo, appName, desk, node, address, r
 
   const mode = modeOf(read);
   const charged = Boolean(read?.account && read.prices && mode === 'enforce');
+  const token = read?.prices ? payToken(read.prices) : null;
+  // The gas ledger's balance as the lanes read it, when they do.
+  const held = lanes && payId ? lanes.held[payId] : undefined;
+  const onLedger = held === undefined ? wallet : held;
 
   return createPortal(
     <dialog ref={ref} className="pwk pwk-dialog pwk-gas" style={themeStyle(theme)} aria-labelledby={titleId}
@@ -255,10 +310,11 @@ function GasDialog({ open, onClose, theme, logo, appName, desk, node, address, r
               <div className="pwk-gas-grid">
                 <NodeCard node={node} read={read} process={process} required={required} need={need} unpayable={unpayable} />
                 {charged && <BalanceCard read={read!} process={process} required={required} />}
+                {lanes && <LanesCard lanes={lanes} to={payId} decimals={token?.decimals ?? 6} symbol={token?.symbol ?? 'PUSD'} />}
               </div>
               {charged && (
                 <TopUp node={node} address={address} prices={read!.prices!} account={read!.account!} process={process}
-                       wallet={wallet} deposit={deposit} fundUrl={fundUrl} />
+                       wallet={onLedger} deposit={deposit} fundUrl={fundUrl} lanes={lanes} />
               )}
             </>
           )}
@@ -338,9 +394,9 @@ function BalanceCard({ read, process, required }: { read: Read; process: string 
   );
 }
 
-function TopUp({ node, address, prices, account, process, wallet, deposit, fundUrl }: {
+function TopUp({ node, address, prices, account, process, wallet, deposit, fundUrl, lanes }: {
   node: string; address: string; prices: GasPrices; account: GasAccount; process: string | null;
-  wallet: bigint | null; deposit: GasProps['deposit']; fundUrl?: string;
+  wallet: bigint | null; deposit: NonNullable<GasProps['deposit']>; fundUrl?: string; lanes: Lanes | null;
 }) {
   const token = payToken(prices);
   const decimals = token?.decimals ?? 6;
@@ -366,11 +422,32 @@ function TopUp({ node, address, prices, account, process, wallet, deposit, fundU
     : 0n;
   const matched = matchUnits > 0n ? writesFor(toPusdUnits(matchUnits, token), prices, process) : null;
   const shortfall = units !== null && wallet !== null && units > wallet;
-  const invalid = units === null || units <= 0n || !token || shortfall
+  // Short here: the planner says what it takes to bring the rest over, from what is read now.
+  const preview = lanes && payId && units !== null && units > 0n && shortfall
+    ? lanes.preview({ ledger: payId, amount: units, deposit: { node } }) : null;
+  const step1 = preview && (preview.kind === 'move' || preview.kind === 'fuel') ? preview : null;
+  const source = step1?.kind === 'move' ? step1.from : step1?.kind === 'fuel' ? step1.ledger : null;
+  const plan = step1 !== null;
+  const waiting = preview?.kind === 'wait' && (preview.stage === 'root' || preview.stage === 'credit');
+  const busyFlow = Boolean(lanes?.flow);
+  const flowGoal = lanes?.flow?.goal;
+  const arriving = busyFlow && flowGoal?.deposit ? BigInt(flowGoal.amount) : 0n;
+  const bad = units === null || units <= 0n || !token
     || (several && (!parsed.wallets.length || parsed.bad.length > 0 || parsed.tooMany));
+  const invalid = bad || (shortfall && !plan) || busyFlow;
+  const routeText = (() => {
+    if (!source || !lanes || units === null) return '';
+    const via = step1?.kind === 'move' && step1.via ? ` via ${lanes.ledger(step1.to)?.name ?? 'another ledger'}` : '';
+    return `${formatUnits(units - (wallet ?? 0n), decimals, 2)} ${symbol} from ${lanes.ledger(source)?.name ?? 'another ledger'}${via}`;
+  })();
 
   const submit = async () => {
     if (invalid || units === null) return;
+    if (lanes && payId) {
+      // One flow, re-planned as it goes: moves and fuel where needed, the deposit, the desk's credit.
+      lanes.start({ ledger: payId, amount: units, deposit: { node } }, several ? parsed.wallets : undefined);
+      return;
+    }
     setBusy(true);
     setResult(null);
     try {
@@ -396,11 +473,14 @@ function TopUp({ node, address, prices, account, process, wallet, deposit, fundU
         ))}
         <input className="pwk-gas-input pwk-mono" inputMode="decimal" value={amount}
                onChange={(e) => setAmount(e.target.value.trim())}
-               aria-label={`Amount in ${symbol}`} aria-invalid={units === null || shortfall} />
+               aria-label={`Amount in ${symbol}`} aria-invalid={units === null || (shortfall && !plan && !waiting && !arriving)} />
       </div>
       <div className="pwk-gas-quote">
-        <span data-tone={shortfall ? 'bad' : undefined}>
-          {shortfall ? `Wallet has ${formatUnits(wallet ?? 0n, decimals, 2)} ${symbol}`
+        <span data-tone={shortfall && !plan && !waiting && !arriving ? 'bad' : undefined}>
+          {busyFlow ? (arriving ? `${formatUnits(arriving, decimals, 2)} ${symbol} in progress` : `${symbol} on its way`)
+            : waiting ? `${symbol} on its way`
+            : plan ? routeText
+            : shortfall ? `Wallet has ${formatUnits(wallet ?? 0n, decimals, 2)} ${symbol}`
             : bought === null ? '—'
               : `+${count(bought)} actions${wallets.length > 1 ? ' each' : ''}${matched ? ` · +${count(matched)} matched` : ''}`}
         </span>
@@ -423,7 +503,9 @@ function TopUp({ node, address, prices, account, process, wallet, deposit, fundU
       )}
       {result && <div className={result.ok ? 'pwk-gas-done' : 'pwk-failure'} role={result.ok ? 'status' : 'alert'}><span>{result.text}</span></div>}
       <button type="submit" className="pwk-btn pwk-btn-primary" disabled={invalid || busy} aria-busy={busy || undefined}>
-        {busy ? <span className="pwk-spin" aria-hidden="true" /> : `Deposit ${units === null ? '' : `${formatUnits(units, decimals, decimals)} ${symbol}`}`}
+        {busy || lanes?.signing ? <span className="pwk-spin" aria-hidden="true" />
+          : busyFlow ? 'In progress'
+            : `${plan ? 'Move and deposit' : 'Deposit'} ${units === null ? '' : `${formatUnits(units, decimals, decimals)} ${symbol}`}`}
       </button>
     </form>
   );

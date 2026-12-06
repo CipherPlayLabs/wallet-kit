@@ -84,7 +84,45 @@ When the node refuses a write with `402`, have your transport call `announceGasR
 
 `useGasMenu()` gives the same summary to your own components, for example a meter in the page header.
 
-A write holds gas for every message it triggers. Sign it with the `Gas-Limit` the node estimates for it: wrap the wallet once with `gasLimitWallet(wallet, { node })`, or tag one item with `addGasLimit(item, { node })`. Neither ever stops a write. If the estimate can't be read, the write goes out without the tag and the node holds its own default. A write the account can't cover gets a `402` from the node; announce it as above.
+### Gas token on several ledgers
+
+A hypertoken such as PUSD keeps one ledger per node, and a node's gas is paid on just one of them: its price table's `pay-order[0]`. Name the token's ledgers and the wallet funds its own gas from wherever it holds the token:
+
+```tsx
+gas={{
+  node,
+  lanes: {
+    ledgers: [{ name: 'L1', id: L1, node: NODE_1 }, { name: 'L2', id: L2, node: NODE_2 }, { name: 'L3', id: L3, node: NODE_3 }],
+    root: { id: ROOT, node: NODE_1 },
+  },
+}}
+```
+
+The menu gets a row per ledger with the wallet's balance, and Move here on each other ledger that holds some. In the dialog, a top-up the gas ledger can't cover becomes Move and deposit. A planner then works it out and re-plans after every step:
+- It moves the token one hop, or two through a ledger both ends accept (the root's `bridgeinfo`).
+- A move is signed on the source ledger's own node. If the wallet can't pay for that write there, the planner first deposits gas on that node from the same ledger. That deposit is free.
+- Then the deposit itself, then the desk's credit.
+- A deposit that stalls is planned around where another way exists.
+- Nothing moves while another of the wallet's moves is on its way.
+
+Each step shows where it stands. The flow is saved per wallet and read back from what the ledgers publish, so a reload picks it up. It only asks the wallet to sign while the dialog is open. The kit signs with the connected AO wallet and sends each write to the node that runs its process, so `deposit` is optional too.
+
+### `@paralith/wallet-kit/lanes`
+
+The same, without React, for any site that moves the token:
+
+```ts
+import { createLanes } from '@paralith/wallet-kit/lanes';
+
+const lanes = createLanes({ ledgers, root });
+await lanes.balances(address);                       // atoms on every ledger
+lanes.route(from, to, quantity, await lanes.accepts()); // the hops
+await lanes.move({ from, to, quantity });            // one Ledger-Move, sent to `from`'s node
+await lanes.moves(address);                          // every move: root, credit, done or rejected
+await lanes.fund({ address, goal: { ledger: L3, amount, deposit: { node: NODE_3 } } }); // the planner, to the end
+```
+
+`nextGasStep` is the planner as a pure function. `sendSigned`, `readReply` and `sendAndReply` are the transport: sign, schedule on a node, and read the slot's reply.
 
 ## Extending the menu
 

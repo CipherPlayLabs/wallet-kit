@@ -1,0 +1,303 @@
+/**
+ * The gas planner in the wallet: PUSD on every ledger, and one flow that
+ * gets gas funded on a node from wherever the wallet holds it -- a move (two
+ * through L1 where it must), fuel for a source node that cannot pay for its
+ * own move, the deposit, the desk's credit. The rules are
+ * `client/lanes.mjs` (`nextGasStep`); the reads and writes are `../lanes`
+ * (`createLanes`); this file polls, signs and shows them.
+ *
+ * One flow per wallet, saved, and re-planned from what is published on every
+ * read, so a reload picks it up and a stalled step is planned around. It only
+ * asks the wallet to sign while the gas dialog is open.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { GAS_CHANGED_EVENT } from './client/gas.mjs';
+import { formatUnits } from './client/gas-view.mjs';
+import { inFlight, markDone, nextGasStep, routeMove, type Accepts, type FlowState, type GasGoal, type GasStep, type PublishedMove } from './client/lanes.mjs';
+import { createLanes, type LaneState, type Ledger, type Signer } from '../lanes';
+import { classify, messageOf } from '../errors';
+
+export type { Ledger } from '../lanes';
+
+export interface LanesConfig {
+  /** Every ledger of the gas token a wallet may hold. */
+  ledgers: Ledger[];
+  /** The root whose `bridgeinfo` says which ledger takes moves from which. Absent: every ledger takes every other. */
+  root?: { id: string; node: string };
+  /** Signs every write; default the connected AO wallet. */
+  signer?: () => Signer | null;
+}
+
+/** A flow: what one click asked for, and what it has sent so far. */
+export interface Flow { goal: GasGoal & { amount: string }; state: FlowState; for?: string[]; at: number }
+
+export interface Lanes {
+  config: LanesConfig;
+  /** Atoms per ledger id; null where unreadable, absent while unread. */
+  held: Record<string, bigint | null>;
+  accepts: Accepts | null;
+  /** This wallet's moves as published (read while watching or a flow runs). */
+  moves: PublishedMove[];
+  flow: Flow | null;
+  step: GasStep | null;
+  signing: boolean;
+  /** Why the flow stopped; it waits for retry() or dismiss(). */
+  error: string;
+  /** The flow just finished: a gas top-up, or a move. */
+  done: 'gas' | 'move' | null;
+  /** What a flow for `goal` would do first, from what is read now. */
+  preview(goal: GasGoal): GasStep | null;
+  start(goal: GasGoal, forWallets?: string[]): void;
+  /** Move `quantity` (default everything) from `from` to `to`; false when it cannot start (yet). */
+  moveAll(from: string, to: string, quantity?: bigint): boolean;
+  retry(): void;
+  dismiss(): void;
+  ledger(id: string): Ledger | undefined;
+}
+
+const IDLE_MS = 30_000;
+const WATCH_MS = 5_000;
+const DONE_MS = 6_000;
+const EMPTY: LaneState = { held: {}, accepts: null, moves: [], gas: {} };
+
+const keyOf = (address: string) => `pwk:gas-flow:${address}`;
+function loadFlow(address: string | null): Flow | null {
+  if (!address) return null;
+  try {
+    const raw = window.localStorage.getItem(keyOf(address));
+    const flow = raw ? JSON.parse(raw) as Flow : null;
+    return flow?.goal && flow.state ? flow : null;
+  } catch { return null; }
+}
+function saveFlow(address: string, flow: Flow | null) {
+  try {
+    if (flow) window.localStorage.setItem(keyOf(address), JSON.stringify(flow));
+    else window.localStorage.removeItem(keyOf(address));
+  } catch { /* private mode: the flow lives as long as the page */ }
+}
+
+/**
+ * The wallet's lanes and its flow. `nodes`: gas nodes to read besides every
+ * ledger's (the site's). `watch` (the dialog is open) reads often and lets
+ * the flow sign; `deposit` is the site's own deposit, if it sends one.
+ */
+export function useLanes({ config, address, nodes, watch, deposit }: {
+  config: LanesConfig | undefined; address: string | null; nodes: string[]; watch: boolean;
+  deposit?: (node: string, amount: bigint, forWallets?: string[]) => Promise<unknown>;
+}): Lanes | null {
+  // A config written inline is a new object every render: key it by what it names.
+  const signer = useRef(config?.signer);
+  signer.current = config?.signer;
+  const configKey = config ? JSON.stringify({ ledgers: config.ledgers, root: config.root ?? null }) : '';
+  const api = useMemo(() => (config ? createLanes({ ...config, signer: () => signer.current?.() ?? null }) : null), [configKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [state, setState] = useState<LaneState>(EMPTY);
+  const [flow, setFlowState] = useState<Flow | null>(null);
+  const [signing, setSigning] = useState(false);
+  const [error, setError] = useState('');
+  const [done, setDone] = useState<'gas' | 'move' | null>(null);
+  const live = useRef(0);
+  const nodeKey = nodes.join('|');
+  const depositNode = flow?.goal.deposit?.node;
+
+  const setFlow = useCallback((next: Flow | null) => {
+    setFlowState(next);
+    if (address) saveFlow(address, next);
+  }, [address]);
+
+  useEffect(() => { setFlowState(loadFlow(address)); setState(EMPTY); setError(''); setDone(null); }, [address]);
+
+  const busy = Boolean(flow) || watch;
+  const load = useCallback(async () => {
+    if (!api || !address) return;
+    const ticket = ++live.current;
+    if (busy) {
+      const next = await api.state(address, [...nodes, ...(depositNode ? [depositNode] : [])]);
+      if (ticket === live.current) setState(next);
+    } else {
+      const [held, accepts] = await Promise.all([api.balances(address), api.accepts()]);
+      if (ticket === live.current) setState((prev) => ({ ...prev, held, accepts }));
+    }
+  }, [api, address, busy, nodeKey, depositNode]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!api || !address) return undefined;
+    void load();
+    const timer = window.setInterval(() => { if (document.visibilityState !== 'hidden') void load(); }, busy ? WATCH_MS : IDLE_MS);
+    const again = () => { void load(); };
+    window.addEventListener(GAS_CHANGED_EVENT, again);
+    return () => { window.clearInterval(timer); window.removeEventListener(GAS_CHANGED_EVENT, again); };
+  }, [api, address, busy, load]);
+
+  const ledgers = useMemo(() => config?.ledgers ?? [], [configKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const plan = useCallback((goal: GasGoal, sent: FlowState = {}) => nextGasStep({ goal, ledgers, flow: sent, ...state }), [ledgers, state]);
+  const step = useMemo(() => (flow ? plan(flow.goal, flow.state) : null), [flow, plan]);
+
+  // A hop the ledgers show credited stays done in the flow once it leaves their windows.
+  useEffect(() => {
+    if (!flow) return;
+    const next = markDone(flow.state, state.moves);
+    if (next !== flow.state) setFlow({ ...flow, state: next });
+  }, [state.moves]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Done: say so for a moment, then forget the flow.
+  useEffect(() => {
+    if (step?.kind !== 'done') return undefined;
+    setDone(flow?.goal.deposit ? 'gas' : 'move');
+    setFlow(null);
+    window.dispatchEvent(new Event(GAS_CHANGED_EVENT));
+    const t = window.setTimeout(() => setDone(null), DONE_MS);
+    return () => window.clearTimeout(t);
+  }, [step?.kind, setFlow]);
+
+  // Sign what is planned, only while watched and not stopped by an error.
+  const running = useRef(false);
+  useEffect(() => {
+    if (!api || !address || !flow || !step || !watch || error || running.current) return;
+    if (step.kind !== 'move' && step.kind !== 'fuel' && step.kind !== 'deposit') return;
+    running.current = true;
+    setSigning(true);
+    (async () => {
+      try {
+        const sent = await api.run(step, { address, flow: flow.state, deposit, forWallets: flow.for });
+        setFlow({ ...flow, state: sent });
+        window.dispatchEvent(new Event(GAS_CHANGED_EVENT));
+      } catch (err) {
+        setError(classify(err) === 'rejected' ? 'Request declined.' : messageOf(err));
+      } finally {
+        running.current = false;
+        setSigning(false);
+      }
+    })();
+  }, [api, address, flow, step, watch, error, deposit, setFlow]);
+
+  if (!config || !address) return null;
+  const start = (goal: GasGoal, forWallets?: string[], first: FlowState = {}) => {
+    setError(''); setDone(null);
+    setFlow({ goal: { ...goal, amount: BigInt(goal.amount).toString() }, state: first, for: forWallets, at: Date.now() });
+  };
+  return {
+    config, held: state.held, accepts: state.accepts, moves: state.moves, flow, step, signing, error, done, start,
+    preview: (goal) => (state.accepts ? plan(goal) : null),
+    moveAll: (from, to, quantity) => {
+      const atoms = quantity ?? state.held[from];
+      if (flow || !atoms || atoms <= 0n || (state.held[from] ?? 0n) < atoms || !state.accepts) return false;
+      // A move follows its own hops, not a balance on `to` that anything else can fill.
+      const route = routeMove({ from, to, quantity: atoms, accepts: state.accepts, lanes: ledgers });
+      if (!route) return false;
+      start({ ledger: to, amount: atoms, deposit: null, move: { from, all: quantity === undefined } }, undefined,
+        { route: route.map((h) => ({ from: h.from, to: h.to, quantity: h.quantity.toString() })) });
+      return true;
+    },
+    retry: () => { setError(''); void load(); },
+    dismiss: () => { setError(''); setFlow(null); },
+    ledger: (id) => ledgers.find((l) => l.id === id),
+  };
+}
+
+const hostOf = (node: string) => { try { return new URL(node).host; } catch { return node; } };
+type Tone = 'good' | 'warn' | 'bad' | undefined;
+
+/** What the gas row says while a flow runs, or null. */
+export function flowLabel(lanes: Lanes | null): { text: string; tone?: 'warn' | 'bad' } | null {
+  if (!lanes) return null;
+  if (lanes.error) return { text: 'Stopped', tone: 'bad' };
+  if (lanes.done) return { text: lanes.done === 'gas' ? 'Credited' : 'Moved' };
+  const s = lanes.step;
+  if (!s) return null;
+  if (s.kind === 'failed' || s.kind === 'short') return { text: 'Stopped', tone: 'bad' };
+  if (s.kind === 'move' || s.kind === 'fuel' || s.kind === 'deposit') return { text: lanes.signing ? 'Sign in wallet' : 'Ready', tone: 'warn' };
+  if (s.kind === 'wait') return { text: s.stage === 'gas' ? 'Waiting for credit' : 'Moving PUSD', tone: 'warn' };
+  return null;
+}
+
+/** This wallet's lane moves on their way to `to` that the running flow did not send. */
+export function incoming(lanes: Lanes | null, to: string | null): PublishedMove[] {
+  if (!lanes || !to) return [];
+  const mine = new Set((lanes.flow?.state.sent ?? []).map((m) => `${m.from}|${m.id}`));
+  return inFlight(lanes.moves).filter((m) => m.to === to && !mine.has(`${m.from}|${m.id}`));
+}
+
+const STAGE = { root: 'Waiting for the root', credit: 'Waiting for credit', done: 'Done', rejected: 'Refused' } as const;
+
+/** The flow: one line per message it sent, and one for what comes next. */
+export function FlowSteps({ lanes, decimals, symbol }: { lanes: Lanes; decimals: number; symbol: string }) {
+  const { flow, step } = lanes;
+  if (!flow) return lanes.done ? <div className="pwk-gas-done" role="status"><span>{lanes.done === 'gas' ? 'Gas credited' : `${symbol} moved`}</span></div> : null;
+  const name = (id: string) => lanes.ledger(id)?.name ?? `${id.slice(0, 6)}…`;
+  const amount = (q: bigint | string) => `${formatUnits(BigInt(q), decimals, 2)} ${symbol}`;
+  const waitingOn = (node: string) => step?.kind === 'wait' && step.stage === 'gas' && step.node === node ? step : null;
+  const rows: Array<{ key: string; label: string; state: string; tone: Tone }> = [];
+  for (const m of flow.state.sent ?? []) {
+    const stage = m.done ? 'done' : lanes.moves.find((p) => p.from === m.from && p.id === m.id)?.stage ?? 'root';
+    rows.push({ key: `m${m.from}${m.id}`, label: `${name(m.from)} → ${name(m.to)} · ${amount(m.quantity)}`,
+      state: STAGE[stage], tone: stage === 'done' ? 'good' : stage === 'rejected' ? 'bad' : 'warn' });
+  }
+  for (const node of Object.keys(flow.state.fuel ?? {})) {
+    const w = waitingOn(node);
+    rows.push({ key: `f${node}`, label: `Gas on ${hostOf(node)}`,
+      state: w ? (w.stalled ? 'Waiting for credit · slow' : 'Waiting for credit') : 'Done', tone: w ? 'warn' : 'good' });
+  }
+  if (flow.state.deposit && flow.goal.deposit) {
+    const w = waitingOn(flow.goal.deposit.node);
+    rows.push({ key: 'd', label: `Gas deposit · ${amount(flow.goal.amount)}`, state: w?.stalled ? 'Waiting for credit · slow' : 'Waiting for credit', tone: 'warn' });
+  }
+  const act = lanes.signing ? 'Sign in wallet' : lanes.error ? 'Stopped' : 'Ready';
+  const actTone: Tone = lanes.error ? 'bad' : 'warn';
+  let next: { label: string; state: string; tone: Tone } | null = null;
+  if (step?.kind === 'move') next = { label: `${name(step.from)} → ${name(step.to)} · ${amount(step.quantity)}`, state: act, tone: actTone };
+  else if (step?.kind === 'fuel') next = { label: `Gas on ${hostOf(step.node)} · ${amount(step.amount)}`, state: act, tone: actTone };
+  else if (step?.kind === 'deposit') next = { label: `Gas deposit · ${amount(step.amount)}`, state: act, tone: actTone };
+  else if (step?.kind === 'wait' && (step.stage === 'root' || step.stage === 'credit') && !rows.length) {
+    next = { label: `${symbol} on its way`, state: STAGE[step.stage], tone: 'warn' };
+  } else if (step?.kind === 'short') {
+    next = { label: symbol, state: step.reason === 'nothing' ? 'None to move' : step.reason === 'unpayable' ? 'Not payable' : 'Not enough', tone: 'bad' };
+  }
+  return (
+    <div className="pwk-gas-flow" role="status" aria-live="polite">
+      {rows.map((r) => (
+        <div className="pwk-gas-row" key={r.key}><span>{r.label}</span><strong data-tone={r.tone}>{r.state}</strong></div>
+      ))}
+      {next && <div className="pwk-gas-row"><span>{next.label}</span><strong data-tone={next.tone}>{next.state}</strong></div>}
+      {lanes.error && (
+        <div className="pwk-failure" role="alert"><span>{lanes.error}</span>
+          <button type="button" className="pwk-link" onClick={lanes.retry}>Retry</button>
+          <button type="button" className="pwk-link" onClick={lanes.dismiss}>Cancel</button></div>
+      )}
+      {(step?.kind === 'failed' || step?.kind === 'short') && !lanes.error && (
+        <div className="pwk-failure" role="alert"><span>{step.kind === 'failed' ? 'The root refused the move.' : 'Stopped.'}</span>
+          <button type="button" className="pwk-link" onClick={lanes.dismiss}>Close</button></div>
+      )}
+    </div>
+  );
+}
+
+/** The wallet's PUSD on every ledger, with a move to `to` from each other one. */
+export function LanesCard({ lanes, to, decimals, symbol }: { lanes: Lanes; to: string | null; decimals: number; symbol: string }) {
+  const coming = incoming(lanes, to);
+  return (
+    <section className="pwk-gas-card pwk-gas-lanes">
+      <h3>{symbol}</h3>
+      {lanes.config.ledgers.map((l) => {
+        const atoms = lanes.held[l.id];
+        const here = l.id === to;
+        const can = Boolean(!here && to && atoms && atoms > 0n && !lanes.flow && lanes.accepts);
+        return (
+          <div className="pwk-gas-row" key={l.id}>
+            <span>{l.name}{here ? ' · gas' : ''}</span>
+            <strong className="pwk-mono">
+              {atoms === undefined ? '…' : atoms === null ? '—' : formatUnits(atoms, decimals, 2)}
+              {can && <button type="button" className="pwk-link pwk-gas-move" onClick={() => to && lanes.moveAll(l.id, to)}>Move here</button>}
+            </strong>
+          </div>
+        );
+      })}
+      {coming.map((m) => (
+        <div className="pwk-gas-row" key={`${m.from}|${m.id}`}>
+          <span>{lanes.ledger(m.from)?.name ?? 'Ledger'} → {lanes.ledger(m.to)?.name ?? 'here'} · {formatUnits(m.quantity, decimals, 2)}</span>
+          <strong data-tone="warn">{STAGE[m.stage]}</strong>
+        </div>
+      ))}
+      <FlowSteps lanes={lanes} decimals={decimals} symbol={symbol} />
+    </section>
+  );
+}

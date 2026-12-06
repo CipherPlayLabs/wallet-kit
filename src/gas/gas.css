@@ -75,6 +75,14 @@
 .pwk .pwk-gas-topup .pwk-btn-primary { display: grid; place-items: center; width: 100%; }
 .pwk .pwk-gas-topup .pwk-btn-primary:disabled { opacity: 0.55; cursor: default; }
 
+/* -- the gas token's ledgers, and a move between them -------------------- */
+.pwk .pwk-gas-lanes { grid-column: 1 / -1; }
+.pwk .pwk-gas-lanes .pwk-gas-row > strong { display: inline-flex; align-items: baseline; gap: 10px; }
+.pwk .pwk-gas-move { font-size: 13px; font-weight: 600; }
+.pwk .pwk-gas-move:disabled { opacity: 0.5; cursor: default; }
+.pwk .pwk-gas-flow { display: grid; gap: 2px; margin-top: 6px; }
+.pwk .pwk-gas-flow .pwk-failure { margin-top: 6px; }
+
 @media (max-width: 640px) {
   .pwk.pwk-gas[data-wide] .pwk-gas-grid { grid-template-columns: 1fr; }
 }
