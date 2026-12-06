@@ -340,7 +340,6 @@ export function LanesCard({ lanes, to, decimals, symbol }: { lanes: Lanes; to: s
           <strong data-tone="warn">{STAGE[m.stage]}</strong>
         </div>
       ))}
-      <FlowSteps lanes={lanes} decimals={decimals} symbol={symbol} />
     </section>
   );
 }

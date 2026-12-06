@@ -18,14 +18,14 @@ import {
   type GasAccount, type GasPrices,
 } from './client/gas.mjs';
 import {
-  LOW, formatUnits, parseUnits, parseWallets, payToken, toPusdUnits, writesFor, writesPerDollar,
+  LOW, formatUnits, parseUnits, parseWallets, payToken, toPusdUnits, writesFor,
 } from './client/gas-view.mjs';
 import { readHeldAtoms } from './client/token-placement.mjs';
 import { classify, messageOf, short } from '../errors';
 import { useWalletExtension } from '../extensions';
 import { AppLogo, Glyph, themeStyle, useOptionalWallet } from '../ui';
 import { GasMenuContext, useGasMenu, type GasMenu, type GasSummary } from './context';
-import { LanesCard, flowLabel, useLanes, type Lanes, type LanesConfig } from './lanes';
+import { FlowSteps, LanesCard, flowLabel, useLanes, type Lanes, type LanesConfig } from './lanes';
 import { createLanes, fundNodes, sessionWrites } from '../lanes';
 
 export { useGasMenu, type GasMenu, type GasSummary } from './context';
@@ -345,7 +345,6 @@ function GasDialog({ open, onClose, theme, logo, appName, node, address, require
 
   return createPortal(
     <dialog ref={ref} className="pwk pwk-dialog pwk-gas" style={themeStyle(theme)} aria-labelledby={titleId}
-            data-wide={charged || undefined}
             onCancel={(e) => { e.preventDefault(); onClose(); }}
             onClick={(e) => { if (e.target === ref.current) onClose(); }}>
       {open && (
@@ -380,15 +379,12 @@ function GasDialog({ open, onClose, theme, logo, appName, node, address, require
                 </div>
               )}
               {tabs.length > 0 && lanes && <FundAll lanes={lanes} sites={sites} reads={reads} first={required ? node : null} links={links} />}
-              <div className="pwk-gas-grid">
-                <NodeCard node={node} read={read} process={process} required={required} need={need} unpayable={unpayable} />
-                {charged && <BalanceCard read={read!} process={process} required={required} />}
-                {lanes && <LanesCard lanes={lanes} to={payId} decimals={token?.decimals ?? 6} symbol={token?.symbol ?? 'PUSD'} />}
-              </div>
               {charged && (
                 <TopUp node={node} address={address} prices={read!.prices!} account={read!.account!} process={process}
                        wallet={onLedger} deposit={deposit} links={links} lanes={lanes} />
               )}
+              <GasCard node={node} read={read} process={process} required={required} need={need} unpayable={unpayable} />
+              {lanes && <LanesCard lanes={lanes} to={payId} decimals={token?.decimals ?? 6} symbol={token?.symbol ?? 'PUSD'} />}
             </>
           )}
         </div>
@@ -407,64 +403,36 @@ function Row({ label, children, tone }: { label: string; children: ReactNode; to
   );
 }
 
-function NodeCard({ node, read, process, required, need = null, unpayable = [] }: {
+/** The node, the wallet's actions left on it (the headline), the price of one, and the sponsored part. */
+function GasCard({ node, read, process, required, need = null, unpayable = [] }: {
   node: string; read: Read | null | undefined; process: string | null; required: boolean;
   /** What the refused action's whole chain needed held, and the nodes it reaches that take no gas from here. */
   need?: number | null; unpayable?: string[];
 }) {
   const mode = modeOf(read);
-  const prices = read?.prices ?? null;
-  const price = mode === 'enforce' && prices ? writePrice(prices, { process }) : null;
-  const perDollar = mode === 'enforce' && prices ? writesPerDollar(prices, process) : null;
-  const actions = actionsOf(read, process);
-  const refused = mode === 'enforce' && (required || actions === 0);
+  const charged = mode === 'enforce' && read?.account && read.prices;
+  const actions = charged ? gasActions(read.account!, read.prices!, { process, pending: !read.noWelcome }) : null;
+  const total = actions?.total ?? 0;
+  const out = Boolean(charged) && (total <= 0 || required);
+  const low = Boolean(charged) && !out && total <= LOW;
+  const price = charged ? writePrice(read.prices!, { process }) : null;
+  const granted = Number(read?.account?.welcome?.granted ?? 0);
+  const sponsored = actions?.welcome ?? 0;
   return (
-    <section className="pwk-gas-card">
-      <h3>Node</h3>
-      <div className="pwk-gas-node">
-        <i data-tone={read === undefined ? undefined : 'good'} aria-hidden="true" />
-        <code className="pwk-mono" title={node}>{hostOf(node)}</code>
+    <section className="pwk-gas-card pwk-gas-status" data-tone={out ? 'bad' : undefined}>
+      <div className="pwk-gas-big">
+        <strong className="pwk-mono">{mode === null ? '…' : charged ? count(total) : mode === 'shadow' ? 'Not charged' : 'Free'}</strong>
+        {charged && <span>actions left</span>}
+        {charged && (out || low) && <span className="pwk-gas-pill" data-tone={out ? 'bad' : 'warn'}>{out ? 'Out of gas' : 'Low'}</span>}
       </div>
-      <Row label="Gas" tone={mode === 'enforce' ? undefined : mode ? 'good' : undefined}>
-        {mode === null ? '…' : mode === 'enforce' ? 'Required' : mode === 'shadow' ? 'Metered, not charged' : 'Free'}
-      </Row>
-      <Row label="Your writes" tone={mode === null ? undefined : refused ? 'bad' : 'good'}>
-        {mode === null ? '…' : refused ? 'Refused until topped up' : mode === 'enforce' ? 'Paid from gas' : 'Not limited'}
-      </Row>
-      {price !== null && <Row label="Per action">{dollars(price)}</Row>}
-      {perDollar !== null && <Row label="$1 buys">{count(perDollar)} actions</Row>}
+      <div className="pwk-gas-meta">
+        <code className="pwk-mono" title={node}>{hostOf(node)}</code>
+        {price !== null && <span>{dollars(price)} per action</span>}
+        {sponsored > 0 ? <span>includes {count(sponsored)} sponsored</span>
+          : granted > 0 && <span>{count(granted)} sponsored used</span>}
+      </div>
       {need !== null && <Row label="This action" tone="bad">{dollars(need)}</Row>}
       {unpayable.length > 0 && <Row label="Not payable" tone="bad">{unpayable.map(hostOf).join(', ')}</Row>}
-    </section>
-  );
-}
-
-function BalanceCard({ read, process, required }: { read: Read; process: string | null; required: boolean }) {
-  const { account, prices } = read as { account: GasAccount; prices: GasPrices };
-  const actions = gasActions(account, prices, { process, pending: !read.noWelcome });
-  const total = actions?.total ?? 0;
-  const out = total <= 0;
-  const low = !out && total <= LOW;
-  const token = payToken(prices);
-  const decimals = token?.decimals ?? 6;
-  const symbol = token?.symbol ?? 'PUSD';
-  const payId = prices['pay-order']?.[0];
-  const own = BigInt(Math.max(0, Math.trunc(Number((payId && account.balances?.[payId]?.balance) ?? 0))));
-  const granted = Number(account.welcome?.granted ?? 0);
-  const left = Number(account.welcome?.left ?? 0);
-  const offered = read.noWelcome ? 0 : Number((prices as { welcome?: { writes?: number } }).welcome?.writes ?? 0);
-  const held = Number((account.chain as { held?: number } | undefined)?.held ?? 0);
-  const tone = out ? 'bad' : low ? 'warn' : 'good';
-  return (
-    <section className="pwk-gas-card" data-tone={out && required ? 'bad' : undefined}>
-      <h3>Gas <span className="pwk-gas-pill" data-tone={tone}>{out ? 'Out of gas' : low ? 'Low' : 'Active'}</span></h3>
-      <div className="pwk-gas-big"><strong className="pwk-mono">{count(total)}</strong><span>actions left</span></div>
-      <Row label="Balance">{formatUnits(own, decimals, 2)} {symbol}</Row>
-      {granted > 0 ? <Row label="Sponsored" tone={left > 0 ? undefined : 'warn'}>{left > 0 ? `${count(left)} of ${count(granted)} left` : `${count(granted)} used`}</Row>
-        : offered > 0 && <Row label="Sponsored">{count(offered)} at first action</Row>}
-      {(actions?.grants ?? 0) > 0 && <Row label="From grants">{count(actions!.grants)}</Row>}
-      {held > 0 && <Row label="Held">{dollars(held)}</Row>}
-      <Row label="Today">{count(Number(account.today?.writes ?? 0))} actions</Row>
     </section>
   );
 }
@@ -555,6 +523,8 @@ function TopUp({ node, address, prices, account, process, wallet, deposit, links
   // Not enough of the token on any ledger, or (without lanes) in the wallet: where to get more.
   const total = lanes ? Object.values(lanes.held).reduce<bigint>((sum, v) => (typeof v === 'bigint' ? sum + v : sum), 0n) : wallet;
   const lacking = units !== null && total !== null && units > total;
+  // The lanes are still being read: no verdict yet.
+  const reading = Boolean(lanes) && shortfall && !plan && !lacking && (!preview || (preview.kind === 'wait' && preview.stage === 'read'));
   const busyFlow = Boolean(lanes?.flow);
   const flowGoal = lanes?.flow?.goal;
   const arriving = busyFlow && flowGoal?.deposit ? BigInt(flowGoal.amount) : 0n;
@@ -599,19 +569,20 @@ function TopUp({ node, address, prices, account, process, wallet, deposit, links
         ))}
         <input className="pwk-gas-input pwk-mono" inputMode="decimal" value={amount}
                onChange={(e) => setAmount(e.target.value.trim())}
-               aria-label={`Amount in ${symbol}`} aria-invalid={units === null || (shortfall && !plan && !waiting && !arriving)} />
+               aria-label={`Amount in ${symbol}`} aria-invalid={units === null || (shortfall && !plan && !waiting && !arriving && !reading)} />
       </div>
       <div className="pwk-gas-quote">
-        <span data-tone={shortfall && !plan && !waiting && !arriving ? 'bad' : undefined}>
+        <span data-tone={shortfall && !plan && !waiting && !arriving && !reading ? 'bad' : undefined}>
           {busyFlow ? (arriving ? `${formatUnits(arriving, decimals, 2)} ${symbol} in progress` : `${symbol} on its way`)
             : waiting ? `${symbol} on its way`
             : plan ? routeText
+            : reading ? '…'
+            : shortfall && lanes && !lacking && preview?.kind === 'short' && preview.reason === 'unpayable' ? `Gas needed on ${hostOf(preview.node ?? node)}`
             : shortfall ? (lanes ? `You hold ${formatUnits(total ?? 0n, decimals, 2)} ${symbol}` : `Wallet has ${formatUnits(wallet ?? 0n, decimals, 2)} ${symbol}`)
             : bought === null ? '—'
               : `+${count(bought)} actions${wallets.length > 1 ? ' each' : ''}${matched ? ` · +${count(matched)} matched` : ''}`}
         </span>
-        {lacking ? <FundLinks links={links} symbol={symbol} />
-          : links.bridge && <a className="pwk-link" href={links.bridge} target="_blank" rel="noreferrer noopener">Get {symbol}</a>}
+        {lacking && <FundLinks links={links} symbol={symbol} />}
       </div>
       <label className="pwk-gas-check">
         <input type="checkbox" checked={several} onChange={(e) => setSeveral(e.target.checked)} />
@@ -634,6 +605,7 @@ function TopUp({ node, address, prices, account, process, wallet, deposit, links
           : busyFlow ? 'In progress'
             : `${plan ? 'Move and deposit' : 'Deposit'} ${units === null ? '' : `${formatUnits(units, decimals, decimals)} ${symbol}`}`}
       </button>
+      {lanes && <FlowSteps lanes={lanes} decimals={decimals} symbol={symbol} />}
     </form>
   );
 }
