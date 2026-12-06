@@ -121,6 +121,14 @@ export function prepareGasLimit(args: {
   node: string; process: string; action?: string | null; account?: string | null; margin?: number;
 } & ReadOptions): Promise<Tag | null>;
 
+export type SignableItem = { target?: string; tags?: Tag[]; data?: unknown; [key: string]: unknown };
+export function addGasLimit<T extends SignableItem>(item: T, args: {
+  node: string; account?: string | null; margin?: number;
+} & ReadOptions): Promise<T>;
+export function gasLimitWallet<W extends { signDataItem(item: any, ...rest: any[]): Promise<any>; getActiveAddress?(): Promise<string> }>(
+  wallet: W, args: { node: string; margin?: number } & ReadOptions,
+): W;
+
 export type GasDesk = { name: string; id: string; node: string };
 export function setGasGraph(graph: unknown): void;
 export function gasDesksOf(graph: unknown): GasDesk[];

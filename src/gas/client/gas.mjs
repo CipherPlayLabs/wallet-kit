@@ -296,6 +296,39 @@ export async function prepareGasLimit({ node, process, action = null, account = 
   return tag;
 }
 
+/**
+ * `item` (a data item to sign: `target`, `tags`) with the `Gas-Limit` its
+ * write should hold, from the node's `/estimate` for its target and `Action`.
+ * An item that names no target, or already carries a `Gas-Limit`, is
+ * returned as it is, as is any item on a node that bills no chains. In
+ * `enforce`, an `account` that cannot hold it throws `GasRequiredError`
+ * before anything is signed.
+ */
+export async function addGasLimit(item, { node, account = null, margin = GAS_LIMIT_MARGIN, ...options }) {
+  const tags = Array.isArray(item?.tags) ? item.tags : [];
+  if (!ADDRESS.test(String(item?.target ?? '')) || tags.some((t) => String(t.name).toLowerCase() === 'gas-limit')) {
+    return item;
+  }
+  const action = tags.find((t) => t.name === 'Action')?.value ?? null;
+  const tag = await prepareGasLimit({ node, process: item.target, action, account, margin, ...options });
+  return tag ? { ...item, tags: [...tags, tag] } : item;
+}
+
+/**
+ * `wallet` (ArConnect-compatible) whose `signDataItem` adds the write's
+ * `Gas-Limit` (`addGasLimit`) for `node`, paid by the wallet's own address.
+ */
+export function gasLimitWallet(wallet, { node, ...options }) {
+  return {
+    ...wallet,
+    async signDataItem(item, ...rest) {
+      let account = null;
+      try { account = (await wallet.getActiveAddress?.()) ?? null; } catch { /* unknown: no hold check */ }
+      return wallet.signDataItem(await addGasLimit(item, { node, account, ...options }), ...rest);
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Where the desk is: the live graph (`processes.gasDesks`, graph-sync.mjs).
 
