@@ -187,7 +187,7 @@ export function canWrite(view, { process, action, recipient = null, writes = 1 }
   if (view === undefined) return undefined;
   if (!view || !view.prices || !view.account || view.account.mode !== 'enforce') return true;
   if (freeWrite(view.prices, { process, action, recipient })) return true;
-  const actions = gasActions(view.account, view.prices, { process });
+  const actions = gasActions(view.account, view.prices, { process, pending: !view.noWelcome });
   return !actions || actions.total >= writes;
 }
 
@@ -351,6 +351,42 @@ export function nextGasStep({
   if (unread) return { kind: 'wait', stage: 'read' };
   const elsewhere = ledgers.reduce((sum, l) => (l.id === T || !held[l.id] ? sum : sum + big(held[l.id])), 0n);
   return { kind: 'short', reason: elsewhere > 0n ? 'insufficient' : 'nothing' };
+}
+
+/** The writes one session of a site's declared actions takes on a node (`{ Action: writes }`), or null when none are declared. */
+export function sessionWrites(actions) {
+  const n = Object.values(actions ?? {}).reduce((sum, w) => sum + Math.max(0, Math.trunc(Number(w) || 0)), 0);
+  return n > 0 ? n : null;
+}
+
+/**
+ * Funding every node a site writes to. `nodes`: [{ node, want }] where `want`
+ * is the writes the wallet should have there (one session); `gas` per node as
+ * nextGasStep takes it. A node is short when it charges and the wallet has
+ * fewer than `want` writes left there. Each short node gets one goal: deposit
+ * `amount` on it, in its own gas ledger. `first` (the node that refused a
+ * write) goes first, then the emptiest. `covered`: the wallet's token on
+ * every ledger adds up to every deposit (fuel for a source node aside, which
+ * the planner finds per step). `total` is what it holds, `need` what they take.
+ */
+export function fundNodes({ nodes, gas = {}, held = {}, amount, first = null }) {
+  const a = BigInt(amount);
+  const short = [];
+  for (const { node, want } of list(nodes)) {
+    const view = gas[node];
+    if (!view?.prices || !view.account || view.account.mode !== 'enforce') continue;
+    const ledger = view.prices['pay-order']?.[0];
+    if (!ledger) continue;
+    const left = gasActions(view.account, view.prices, { pending: !view.noWelcome })?.total ?? 0;
+    if (left < Math.max(1, Number(want) || 0)) short.push({ node, ledger, left });
+  }
+  short.sort((x, y) => (x.node === first ? -1 : y.node === first ? 1 : x.left - y.left));
+  const total = Object.values(held).reduce((sum, v) => (typeof v === 'bigint' ? sum + v : sum), 0n);
+  const need = a * BigInt(short.length);
+  return {
+    goals: short.map((s) => ({ ledger: s.ledger, amount: a, deposit: { node: s.node } })),
+    short: short.map((s) => s.node), need, total, covered: short.length > 0 && total >= need,
+  };
 }
 
 /** The MoveId a `Ledger-Move` reply carries, or a thrown reason (the ledger's own words when it refused). */

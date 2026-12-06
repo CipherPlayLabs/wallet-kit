@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  STALL_MS, acceptsOf, fuelAmount, inFlight, markDone, ledgerMoveTags, moveIdOf, movesOf, nextGasStep, paidIn, planMove, readPublished, routeMove,
+  STALL_MS, acceptsOf, fuelAmount, fundNodes, sessionWrites, inFlight, markDone, ledgerMoveTags, moveIdOf, movesOf, nextGasStep, paidIn, planMove, readPublished, routeMove,
 } from '../src/gas/client/lanes.mjs';
 
 const L1 = '1'.repeat(43), L2 = '2'.repeat(43), L3 = '3'.repeat(43);
@@ -87,7 +87,7 @@ const prices = (token, node) => ({
   free: [{ action: 'Transfer', process: token, recipient: DESK(node) }],
 });
 const account = (token, { balance = 0, deposited = 0, welcome = 0 } = {}) => ({
-  mode: 'enforce', balances: { [token]: { balance, deposited, credited: 0 } }, welcome: { left: welcome }, 'grants-received': [],
+  mode: 'enforce', balances: { [token]: { balance, deposited, credited: 0 } }, welcome: { granted: 100, left: welcome }, 'grants-received': [],
 });
 /** Gas on every node: `w` the welcome writes left on each, `b` the gas balance on each. */
 const gasOf = ({ w = {}, b = {}, d = {} } = {}) => Object.fromEntries(LEDGERS.map((l) => [l.node,
@@ -258,4 +258,72 @@ test('published reads unwrap the node envelope and read the landing page as abse
   assert.equal(await readPublished('https://n', L1, 'x', { fetch: at('<!DOCTYPE html><html></html>') }), null);
   assert.equal(await readPublished('https://n', L1, 'x', { fetch: at('', 404) }), null);
   await assert.rejects(readPublished('https://n', L1, 'x', { fetch: at('', 502) }), /502/);
+});
+
+// A site on several nodes (fundNodes): which are short of a session, in what order, and whether the wallet covers them.
+test('several nodes: only those short of a session are funded, the refused one first, then the emptiest', () => {
+  assert.equal(sessionWrites({ Bet: 10, Cashout: 1 }), 11);
+  assert.equal(sessionWrites({}), null);
+  // 50 atoms a write: N1 has 30 writes, N2 has 2, N3 has none.
+  const gas = gasOf({ b: { [N1]: 1500, [N2]: 100, [N3]: 0 } });
+  const nodes = [{ node: N1, want: 20 }, { node: N2, want: 20 }, { node: N3, want: 5 }];
+  const plan = fundNodes({ nodes, gas, held: held({ [L1]: 5n * P }), amount: P });
+  assert.deepEqual(plan.short, [N3, N2]);
+  assert.deepEqual(plan.goals, [{ ledger: L3, amount: P, deposit: { node: N3 } }, { ledger: L2, amount: P, deposit: { node: N2 } }]);
+  assert.equal(plan.need, 2n * P);
+  assert.equal(plan.covered, true);
+  // The node that refused a write goes first.
+  assert.deepEqual(fundNodes({ nodes, gas, held: held({ [L1]: 5n * P }), amount: P, first: N2 }).short, [N2, N3]);
+});
+
+test('several nodes: PUSD across every ledger short of every deposit is not covered', () => {
+  const gas = gasOf();
+  const nodes = [{ node: N2, want: 1 }, { node: N3, want: 1 }];
+  const plan = fundNodes({ nodes, gas, held: held({ [L1]: P, [L2]: P / 2n }), amount: P });
+  assert.equal(plan.need, 2n * P);
+  assert.equal(plan.total, P + P / 2n);
+  assert.equal(plan.covered, false);
+  assert.equal(fundNodes({ nodes, gas, held: held(), amount: P }).total, 0n);
+});
+
+test('several nodes: a node that charges nothing, or is unread, is never short', () => {
+  const gas = { ...gasOf(), [N1]: null, [N2]: undefined };
+  const plan = fundNodes({ nodes: [{ node: N1, want: 20 }, { node: N2, want: 20 }, { node: N3, want: 20 }], gas, held: held({ [L1]: 9n * P }), amount: P });
+  assert.deepEqual(plan.short, [N3]);
+  assert.equal(fundNodes({ nodes: [{ node: N1, want: 20 }], gas, held: held(), amount: P }).covered, false);
+});
+
+test('a wallet the node has not granted its welcome yet counts the welcome writes it gets at its first write', async () => {
+  const { gasActions } = await import('../src/gas/client/gas.mjs');
+  const p = { ...prices(L3, N3), welcome: { writes: 100 } };
+  assert.equal(gasActions({ mode: 'enforce', balances: {}, welcome: { granted: 0, left: 0 } }, p).total, 100);
+  assert.equal(gasActions({ mode: 'enforce', balances: {}, welcome: { granted: 100, left: 0 } }, p).total, 0);
+  assert.equal(gasActions({ mode: 'enforce', balances: {}, welcome: { granted: 100, left: 7 } }, p).total, 7);
+});
+
+test('a node that refused the wallet a write: its welcome not yet granted counts for nothing, and the planner fuels it', async () => {
+  const { gasActions } = await import('../src/gas/client/gas.mjs');
+  const p = { ...prices(L1, N1), welcome: { writes: 100 } };
+  const fresh = { mode: 'enforce', balances: {}, welcome: { granted: 0, left: 0 }, 'grants-received': [] };
+  assert.equal(gasActions(fresh, p, { pending: false }).total, 0);
+  // PUSD on L1, a node that has not granted its welcome: the move goes straight out, until the node refuses it.
+  const gas = { ...gasOf(), [N1]: { prices: p, account: fresh } };
+  assert.equal(step({ held: held({ [L1]: 5n * P }), gas }).kind, 'move');
+  const after = step({ held: held({ [L1]: 5n * P }), gas: { ...gas, [N1]: { ...gas[N1], noWelcome: true } } });
+  assert.equal(after.kind, 'fuel');
+  assert.equal(after.node, N1);
+});
+
+test('live graph (2026-12-06): L1 -> L3 is one Ledger-Move straight to L3, and the planner plans just that', () => {
+  // The root's bridgeinfo as read live: L1 <- L2, L2 <- L1, L3 <- L1.
+  const live = acceptsOf({ ledgers: {
+    [L1]: { accepts: [L2], status: 'active' }, [L2]: { accepts: [L1], status: 'active' }, [L3]: { accepts: [L1], status: 'active' },
+  } });
+  assert.deepEqual(routeMove({ from: L1, to: L3, quantity: 25n * P, accepts: live, lanes: LANES }), [{ from: L1, to: L3, quantity: 25n * P }]);
+  const s = step({ accepts: live, held: held({ [L1]: 30n * P }), gas: gasOf({ w: { [N1]: 100 } }) });
+  assert.equal(s.kind, 'move');
+  assert.equal(s.from, L1);
+  assert.equal(s.to, L3);
+  assert.equal(s.via, false);
+  assert.deepEqual(ledgerMoveTags({ to: s.to, quantity: s.quantity }).find((t) => t.name === 'Destination').value, L3);
 });

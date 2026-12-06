@@ -136,7 +136,7 @@ export function inToken(prices: GasPrices | null | undefined, token: string, pus
 export type GasActions = { price: number; own: number; grants: number; welcome: number; held: number; total: number };
 export function gasActions(
   account: GasAccount | null | undefined, prices: GasPrices | null | undefined,
-  options?: { process?: string | null; now?: number },
+  options?: { process?: string | null; now?: number; pending?: boolean },
 ): GasActions | null;
 export function actionsLeft(
   account: GasAccount | null | undefined, prices: GasPrices | null | undefined,

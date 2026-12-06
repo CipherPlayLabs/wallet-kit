@@ -3,10 +3,11 @@ export type Accepts = Record<string, string[]>;
 export interface Hop { from: string; to: string; quantity: bigint }
 export type MoveStage = 'root' | 'credit' | 'done' | 'rejected';
 export interface PublishedMove { from: string; to: string; quantity: bigint; id: string; at: number; stage: MoveStage }
-export interface GasView { prices: any; account: any }
+/** A node's gas for a wallet; `noWelcome`: the node refused it a write, so a welcome not yet granted is not counted. */
+export interface GasView { prices: any; account: any; noWelcome?: boolean }
 export interface SentMove { from: string; to: string; quantity: string; id: string; at: number; done?: boolean }
 /** What a flow already sent; kept between steps (and across a reload). */
-export interface FlowState { route?: Array<{ from: string; to: string; quantity: string }>; sent?: SentMove[]; fuel?: Record<string, { paid: string; at: number }>; deposit?: { paid: string; at: number } | null }
+export interface FlowState { route?: Array<{ from: string; to: string; quantity: string }>; sent?: SentMove[]; fuel?: Record<string, { paid: string; at: number; amount?: string }>; deposit?: { paid: string; at: number; amount?: string } | null }
 export interface GasGoal { ledger: string; amount: bigint | string; deposit: { node: string } | null; prefer?: string; move?: { from: string; all?: boolean } }
 /** Which hop of a route a step is about. */
 type Hop = { hop?: number; of?: number };
@@ -32,6 +33,11 @@ export function nextGasStep(input: {
   accepts?: Accepts | null; gas?: Record<string, GasView | null | undefined>; moves?: PublishedMove[]; flow?: FlowState;
   now?: number; stallMs?: number; moveWrites?: number;
 }): GasStep;
+export function sessionWrites(actions: Record<string, number> | null | undefined): number | null;
+export function fundNodes(args: {
+  nodes: Array<{ node: string; want: number }>; gas?: Record<string, GasView | null | undefined>;
+  held?: Record<string, bigint | null | undefined>; amount: bigint | string | number; first?: string | null;
+}): { goals: GasGoal[]; short: string[]; need: bigint; total: bigint; covered: boolean };
 export function readPublished(node: string, pid: string, key: string, options?: { fetch?: typeof fetch }): Promise<unknown>;
 export function acceptsOf(bridgeinfo: unknown): Accepts | null;
 export function routeMove(args: { from: string; to: string; quantity: bigint | string | number; accepts: Accepts | null; lanes: Array<string | { id: string }> }): Hop[] | null;
