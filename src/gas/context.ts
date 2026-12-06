@@ -14,6 +14,15 @@ export interface GasSummary {
   low: boolean;
 }
 
-export interface GasMenu { summary: GasSummary | null; open(): void }
+export interface GasMenu {
+  summary: GasSummary | null;
+  open(): void;
+  /**
+   * Move `quantity` (default: everything) the wallet holds on ledger `from` to
+   * the gas ledger, through another ledger where it must, shown in the dialog.
+   * false when it cannot (yet): no route read, not enough, or a move already running.
+   */
+  move(from: string, quantity?: bigint): boolean;
+}
 export const GasMenuContext = createContext<GasMenu | null>(null);
 export const useGasMenu = () => useContext(GasMenuContext);
