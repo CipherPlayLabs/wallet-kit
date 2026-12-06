@@ -84,6 +84,8 @@ When the node refuses a write with `402`, have your transport call `announceGasR
 
 `useGasMenu()` gives the same summary to your own components, for example a meter in the page header.
 
+A write holds gas for every message it triggers. Sign it with the `Gas-Limit` the node estimates for it: wrap the wallet once with `gasLimitWallet(wallet, { node })`, or tag one item with `addGasLimit(item, { node })`. Neither ever stops a write. If the estimate can't be read, the write goes out without the tag and the node holds its own default. A write the account can't cover gets a `402` from the node; announce it as above.
+
 ## Extending the menu
 
 Any component under `<WalletKit>` can add rows to the account menu, and a line under the button, for as long as it is mounted:

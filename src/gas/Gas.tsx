@@ -44,7 +44,7 @@ export interface GasConfig {
 
 export interface GasProps extends GasConfig { children?: ReactNode }
 
-type Focus = { node: string; process: string | null; required: boolean };
+type Focus = { node: string; process: string | null; required: boolean; need: number | null; unpayable: string[] };
 type Read = { desk: boolean; account: GasAccount | null; prices: GasPrices | null };
 
 const SUMMARY_MS = 30_000;
@@ -144,8 +144,11 @@ export function Gas({ node: siteNode, desk, deposit, processFor, fundUrl, chain 
   // A write refused for gas opens the dialog on the node that refused it.
   useEffect(() => {
     const onRequired = (event: Event) => {
-      const err = (event as CustomEvent<{ node?: string | null; process?: string | null } | undefined>).detail;
-      setFocus({ node: clean(err?.node || node), process: err?.process ?? null, required: true });
+      const err = (event as CustomEvent<{ node?: string | null; process?: string | null; limit?: number | null; unpayable?: string[] } | undefined>).detail;
+      setFocus({
+        node: clean(err?.node || node), process: err?.process ?? null, required: true,
+        need: err?.limit ?? null, unpayable: err?.unpayable ?? [],
+      });
       setOpen(true);
     };
     window.addEventListener(GAS_REQUIRED_EVENT, onRequired);
@@ -175,6 +178,7 @@ export function Gas({ node: siteNode, desk, deposit, processFor, fundUrl, chain 
         <GasDialog
           open={open && Boolean(address)} onClose={close} theme={kit.app.theme} logo={kit.app.logo} appName={kit.app.name}
           desk={desk} node={target} address={address} required={Boolean(focus?.required)}
+          need={focus?.need ?? null} unpayable={focus?.unpayable ?? []}
           process={focus?.process ?? siteProcess} deposit={deposit} fundUrl={fundUrl}
           onConnect={() => kit.open(chain)}
         />
@@ -190,9 +194,10 @@ function gasLabel(summary: GasSummary | null): string {
   return summary.mode === 'shadow' ? 'Not charged' : 'Free';
 }
 
-function GasDialog({ open, onClose, theme, logo, appName, desk, node, address, required, process, deposit, fundUrl, onConnect }: {
+function GasDialog({ open, onClose, theme, logo, appName, desk, node, address, required, need, unpayable, process, deposit, fundUrl, onConnect }: {
   open: boolean; onClose(): void; theme?: Parameters<typeof themeStyle>[0]; logo?: ReactNode | string; appName: string;
   desk: GasConfig['desk']; node: string; address: string | null; required: boolean; process: string | null;
+  need: number | null; unpayable: string[];
   deposit: GasProps['deposit']; fundUrl?: string; onConnect(): void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -248,7 +253,7 @@ function GasDialog({ open, onClose, theme, logo, appName, desk, node, address, r
                   <button type="button" className="pwk-link" onClick={() => void reload()}>Retry</button></div>
               )}
               <div className="pwk-gas-grid">
-                <NodeCard node={node} read={read} process={process} required={required} />
+                <NodeCard node={node} read={read} process={process} required={required} need={need} unpayable={unpayable} />
                 {charged && <BalanceCard read={read!} process={process} required={required} />}
               </div>
               {charged && (
@@ -273,7 +278,11 @@ function Row({ label, children, tone }: { label: string; children: ReactNode; to
   );
 }
 
-function NodeCard({ node, read, process, required }: { node: string; read: Read | null | undefined; process: string | null; required: boolean }) {
+function NodeCard({ node, read, process, required, need = null, unpayable = [] }: {
+  node: string; read: Read | null | undefined; process: string | null; required: boolean;
+  /** What the refused action's whole chain needed held, and the nodes it reaches that take no gas from here. */
+  need?: number | null; unpayable?: string[];
+}) {
   const mode = modeOf(read);
   const prices = read?.prices ?? null;
   const price = mode === 'enforce' && prices ? writePrice(prices, { process }) : null;
@@ -295,6 +304,8 @@ function NodeCard({ node, read, process, required }: { node: string; read: Read 
       </Row>
       {price !== null && <Row label="Per action">{dollars(price)}</Row>}
       {perDollar !== null && <Row label="$1 buys">{count(perDollar)} actions</Row>}
+      {need !== null && <Row label="This action" tone="bad">{dollars(need)}</Row>}
+      {unpayable.length > 0 && <Row label="Not payable" tone="bad">{unpayable.map(hostOf).join(', ')}</Row>}
     </section>
   );
 }
@@ -312,6 +323,7 @@ function BalanceCard({ read, process, required }: { read: Read; process: string 
   const own = BigInt(Math.max(0, Math.trunc(Number((payId && account.balances?.[payId]?.balance) ?? 0))));
   const granted = Number(account.welcome?.granted ?? 0);
   const left = Number(account.welcome?.left ?? 0);
+  const held = Number((account.chain as { held?: number } | undefined)?.held ?? 0);
   const tone = out ? 'bad' : low ? 'warn' : 'good';
   return (
     <section className="pwk-gas-card" data-tone={out && required ? 'bad' : undefined}>
@@ -320,6 +332,7 @@ function BalanceCard({ read, process, required }: { read: Read; process: string 
       <Row label="Balance">{formatUnits(own, decimals, 2)} {symbol}</Row>
       {granted > 0 && <Row label="Free actions">{count(left)} of {count(granted)}</Row>}
       {(actions?.grants ?? 0) > 0 && <Row label="From grants">{count(actions!.grants)}</Row>}
+      {held > 0 && <Row label="Held">{dollars(held)}</Row>}
       <Row label="Today">{count(Number(account.today?.writes ?? 0))} actions</Row>
     </section>
   );

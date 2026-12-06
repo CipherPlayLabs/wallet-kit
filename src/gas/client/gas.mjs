@@ -39,7 +39,10 @@ const HTML = /^\s*(?:<!doctype\s+html|<html|<head|<body)/i;
 
 /** The node refused the write for gas: top up (or be granted gas), then send again. */
 export class GasRequiredError extends Error {
-  constructor({ price = null, balance = null, node = null, account = null, process = null, detail = '' } = {}) {
+  constructor({
+    price = null, balance = null, node = null, account = null, process = null, detail = '',
+    limit = null, estimate = null, held = null, unpayable = [],
+  } = {}) {
     const need = price === null ? '' : ` It costs ${price}`;
     const have = balance === null ? '' : `${need ? ';' : ' The'} balance is ${balance}`;
     super(`Gas required${node ? ` on ${node}` : ''}.${need}${have}${need || have ? ' (PUSD base units).' : ''}`
@@ -55,6 +58,13 @@ export class GasRequiredError extends Error {
     this.node = node;
     this.account = account;
     this.process = process;
+    /** What the write's whole chain needed held (`Gas-Limit`), and the node's estimate for it. */
+    this.limit = limit;
+    this.estimate = estimate;
+    /** What the account's chains in flight already hold. */
+    this.held = held;
+    /** Nodes the chain reaches that do not take this gas: a top-up does not help. */
+    this.unpayable = Array.isArray(unpayable) ? unpayable : [];
   }
 }
 
@@ -110,19 +120,24 @@ export function gasInt(value) {
  */
 export function parseGasRequired(res, { node = null, account = null, process = null, body = null } = {}) {
   if (!isGasRefusal(res)) return null;
-  let price = gasInt(header(res.headers, 'price'));
-  let balance = gasInt(header(res.headers, 'balance'));
+  const fields = {};
+  for (const name of ['price', 'balance', 'limit', 'estimate', 'held']) fields[name] = gasInt(header(res.headers, name));
+  let unpayable = String(header(res.headers, 'unpayable') ?? '').split(/[\s,"()]+/).filter((n) => /^https?:/.test(n));
   const text = body === null || body === undefined ? (typeof res.body === 'string' || res.body instanceof Uint8Array ? res.body : '') : body;
   const str = typeof text === 'string' ? text : new TextDecoder().decode(text);
-  if ((price === null || balance === null) && /^\s*\{/.test(str)) {
+  let message = str;
+  if (/^\s*\{/.test(str)) {
     try {
       const json = JSON.parse(str);
-      if (price === null) price = gasInt(json?.price);
-      if (balance === null) balance = gasInt(json?.balance);
+      for (const name of Object.keys(fields)) if (fields[name] === null) fields[name] = gasInt(json?.[name]);
+      if (!unpayable.length && Array.isArray(json?.unpayable)) unpayable = json.unpayable.filter((n) => typeof n === 'string');
+      if (typeof json?.body === 'string') message = json.body;
     } catch { /* the headers are the contract; a body is a bonus */ }
   }
-  const detail = HTML.test(str) ? '' : str.trim().slice(0, 120);
-  return new GasRequiredError({ price, balance, node, account, process, detail: detail === 'Insufficient funds' ? '' : detail });
+  const detail = HTML.test(message) ? '' : message.trim().slice(0, 120);
+  return new GasRequiredError({
+    ...fields, unpayable, node, account, process, detail: detail === 'Insufficient funds' ? '' : detail,
+  });
 }
 
 /** As `parseGasRequired`, reading a fetch Response's body. */
@@ -204,6 +219,110 @@ export async function readGasPrices(node, options = {}) {
   return { ...value.prices, desk: value.desk ?? null, 'refreshed-at': value['refreshed-at'] ?? null };
 }
 
+/**
+ * What a write of `action` to `process` holds by default for its whole chain
+ * (GAS_CHAIN_BILLING.md): `{ process, action, price, estimate, nodes,
+ * unpayable, mode }`, or null when the node bills no chains (an older node
+ * answers this path with no JSON object).
+ */
+export async function readGasEstimate(node, process, action = null, options = {}) {
+  if (!ADDRESS.test(String(process ?? ''))) throw new Error(`Not a process: ${process}`);
+  const query = `process=${encodeURIComponent(process)}${action ? `&action=${encodeURIComponent(action)}` : ''}`;
+  const value = await readGas(node, `estimate?${query}`, options);
+  return value && gasInt(value.estimate) !== null && typeof value.mode === 'string' ? value : null;
+}
+
+/** The share of the estimate a write holds above it, and never less than one write. */
+export const GAS_LIMIT_MARGIN = 0.25;
+
+// What `prepareGasLimit` read lately, so a write does not wait on three reads:
+// estimates and prices for a minute, an account (its holds move with every
+// write) for a few seconds, and nothing past a deposit.
+const ESTIMATE_MS = 60_000;
+const ACCOUNT_MS = 3_000;
+/** The longest a write waits on the gas reads before it is signed without them. */
+export const GAS_LIMIT_READ_MS = 3_000;
+const reads = new Map();
+async function recently(key, ttl, read) {
+  const hit = reads.get(key);
+  if (hit && hit.until > Date.now()) return hit.value;
+  const value = await read();
+  reads.set(key, { value, until: Date.now() + ttl });
+  return value;
+}
+if (typeof globalThis.addEventListener === 'function') {
+  globalThis.addEventListener('paralith:gas-changed', () => reads.clear());
+}
+
+/** The `Gas-Limit` for an estimate: the estimate plus the margin, in PUSD units. */
+export function gasLimit(estimate, price = 0, margin = GAS_LIMIT_MARGIN) {
+  const est = gasInt(estimate) ?? 0;
+  return est + Math.max(gasInt(price) ?? 0, Math.ceil(est * margin));
+}
+
+/**
+ * Before a write is signed: the `Gas-Limit` tag it should carry -- what the
+ * node learned its process and `Action` cost, plus the margin -- or null, to
+ * sign as before and let the node hold its own default. Null too when the
+ * node has learned nothing past one write for it (a process it has not seen
+ * run, or one that costs a single write), so another node's guess never
+ * lowers what the right node would hold.
+ *
+ * It never refuses a write: whether the account can hold the limit is the
+ * node's decision, answered with a 402 before anything is assigned (a wallet
+ * with no gas still pays in, and a new one still gets its welcome writes).
+ * And the reads never block one: a failed or slow read (`GAS_LIMIT_READ_MS`)
+ * is null.
+ */
+export async function prepareGasLimit({ node, process, action = null, margin = GAS_LIMIT_MARGIN, ...options }) {
+  const timeout = AbortSignal.timeout(GAS_LIMIT_READ_MS);
+  const signal = options.signal && AbortSignal.any ? AbortSignal.any([options.signal, timeout]) : timeout;
+  let estimate;
+  try {
+    estimate = await recently(`e|${cleanNode(node)}|${process}|${action ?? ''}`, ESTIMATE_MS,
+      () => readGasEstimate(node, process, action, { ...options, signal }));
+  } catch {
+    return null;
+  }
+  if (!estimate || estimate.mode === 'off') return null;
+  const est = gasInt(estimate.estimate);
+  const price = gasInt(estimate.price) ?? 0;
+  if (est === null || est <= price) return null;
+  return { name: 'Gas-Limit', value: String(gasLimit(est, price, margin)) };
+}
+
+/**
+ * `item` (a data item to sign: `target`, `tags`) with the `Gas-Limit` its
+ * write should hold (`prepareGasLimit` for its target and `Action`). An item
+ * with no target, one that already carries a `Gas-Limit`, or one the node has
+ * no estimate for is returned as it is. It never refuses and never waits long.
+ */
+export async function addGasLimit(item, { node, margin = GAS_LIMIT_MARGIN, ...options }) {
+  const tags = Array.isArray(item?.tags) ? item.tags : [];
+  if (!ADDRESS.test(String(item?.target ?? '')) || tags.some((t) => String(t.name).toLowerCase() === 'gas-limit')) {
+    return item;
+  }
+  const action = tags.find((t) => t.name === 'Action')?.value ?? null;
+  const tag = await prepareGasLimit({ node, process: item.target, action, margin, ...options });
+  return tag ? { ...item, tags: [...tags, tag] } : item;
+}
+
+/**
+ * `wallet` (ArConnect-compatible) with a `signDataItem` that adds each
+ * write's `Gas-Limit` from `node` (`addGasLimit`). Everything else is the
+ * wallet's own, called on the wallet itself.
+ */
+export function gasLimitWallet(wallet, { node, ...options }) {
+  const signDataItem = async (item, ...rest) => wallet.signDataItem(await addGasLimit(item, { node, ...options }), ...rest);
+  return new Proxy(wallet, {
+    get(target, key) {
+      if (key === 'signDataItem') return signDataItem;
+      const value = Reflect.get(target, key, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Where the desk is: the live graph (`processes.gasDesks`, graph-sync.mjs).
 
@@ -273,7 +392,7 @@ export function gasActions(account, prices, { process = null, now = Date.now() }
   const price = writePrice(prices, { process });
   if (price === null) return null;
   if (price === 0 || account.mode === 'off') {
-    return { price, own: Infinity, grants: Infinity, welcome: Infinity, total: Infinity };
+    return { price, own: Infinity, grants: Infinity, welcome: Infinity, held: 0, total: Infinity };
   }
   const order = Array.isArray(prices['pay-order']) ? prices['pay-order'] : Object.keys(prices.tokens ?? {});
   let own = 0;
@@ -290,7 +409,11 @@ export function gasActions(account, prices, { process = null, now = Date.now() }
   }
   const grants = Math.floor(grantUnits / price);
   const welcome = Math.max(0, gasInt(account.welcome?.left) ?? 0);
-  return { price, own, grants, welcome, total: own + grants + welcome };
+  // What the account's chains in flight hold is not spendable (GAS_CHAIN_BILLING.md),
+  // once chains are what the node charges; a shadow hold touches no balance.
+  const held = account.chain?.mode === 'enforce'
+    ? Math.ceil(Math.max(0, gasInt(account.chain?.held) ?? 0) / price) : 0;
+  return { price, own, grants, welcome, held, total: Math.max(0, own + grants + welcome - held) };
 }
 
 /** Writes left for `account` at `prices` (own + grants + welcome); see `gasActions`. */
