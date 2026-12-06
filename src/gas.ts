@@ -7,6 +7,7 @@
  * GAS_CHANGED_EVENT (a deposit landed).
  */
 export * from './gas/client/gas.mjs';
+export * from './gas/client/lanes.mjs';
 export {
   READ_GRANT_LOW, READ_GRANT_RETRY_MS, READ_GRANT_UNITS, READ_KEY_TTL_MS, createReadSigner, matchesFreeRead, newReadKey, readNeedsSignature, signReadHeaders,
 } from './gas/client/read-signer.mjs';

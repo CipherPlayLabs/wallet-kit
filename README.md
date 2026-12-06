@@ -84,6 +84,27 @@ When the node refuses a write with `402`, have your transport call `announceGasR
 
 `useGasMenu()` gives the same summary to your own components, for example a meter in the page header.
 
+### Gas token on several ledgers
+
+A hypertoken such as PUSD keeps one ledger per node, and a node's gas is paid on just one of them: its price table's `pay-order[0]`. Name the token's ledgers and the kit brings the wallet's balance to the right one:
+
+```tsx
+import { ledgerMoveTags } from '@paralith/wallet-kit/gas';
+
+gas={{
+  node, deposit,
+  lanes: {
+    ledgers: [{ name: 'L1', id: L1, node: NODE_1 }, { name: 'L3', id: L3, node: NODE_3 }],
+    root: { id: ROOT, node: NODE_1 },
+    move: (from, to, quantity) => sendAndReply({ process: from.id, node: from.node, tags: ledgerMoveTags({ to, quantity }) }),
+  },
+}}
+```
+
+With `lanes`, the menu gets a row per ledger with the wallet's balance on it. A row holding some of the token on another ledger offers Move here. The dialog lists every ledger, too. A top-up that the gas ledger can't cover becomes Move and deposit. That's one `Ledger-Move` from a ledger holding enough, or two through a ledger both ends accept (the root's `bridgeinfo`), then the deposit, then the desk's credit. Each step shows where it stands. The flow is saved per wallet and read back from what the ledgers and root publish, so a reload picks it up. It only asks the wallet to sign while the dialog is open.
+
+`move` resolves to the ledger's reply: `MoveId` when it took the move, or `error`. Without `root`, every ledger is taken to accept every other.
+
 A write holds gas for every message it triggers. Sign it with the `Gas-Limit` the node estimates for it: wrap the wallet once with `gasLimitWallet(wallet, { node })`, or tag one item with `addGasLimit(item, { node })`. Neither ever stops a write. If the estimate can't be read, the write goes out without the tag and the node holds its own default. A write the account can't cover gets a `402` from the node; announce it as above.
 
 ## Extending the menu
