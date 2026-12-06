@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GAS_CHANGED_EVENT } from './client/gas.mjs';
 import { formatUnits } from './client/gas-view.mjs';
-import { inFlight, nextGasStep, type Accepts, type FlowState, type GasGoal, type GasStep, type PublishedMove } from './client/lanes.mjs';
+import { inFlight, markDone, nextGasStep, routeMove, type Accepts, type FlowState, type GasGoal, type GasStep, type PublishedMove } from './client/lanes.mjs';
 import { createLanes, type LaneState, type Ledger, type Signer } from '../lanes';
 import { classify, messageOf } from '../errors';
 
@@ -43,7 +43,8 @@ export interface Lanes {
   signing: boolean;
   /** Why the flow stopped; it waits for retry() or dismiss(). */
   error: string;
-  done: boolean;
+  /** The flow just finished: a gas top-up, or a move. */
+  done: 'gas' | 'move' | null;
   /** What a flow for `goal` would do first, from what is read now. */
   preview(goal: GasGoal): GasStep | null;
   start(goal: GasGoal, forWallets?: string[]): void;
@@ -93,7 +94,7 @@ export function useLanes({ config, address, nodes, watch, deposit }: {
   const [flow, setFlowState] = useState<Flow | null>(null);
   const [signing, setSigning] = useState(false);
   const [error, setError] = useState('');
-  const [done, setDone] = useState(false);
+  const [done, setDone] = useState<'gas' | 'move' | null>(null);
   const live = useRef(0);
   const nodeKey = nodes.join('|');
   const depositNode = flow?.goal.deposit?.node;
@@ -103,7 +104,7 @@ export function useLanes({ config, address, nodes, watch, deposit }: {
     if (address) saveFlow(address, next);
   }, [address]);
 
-  useEffect(() => { setFlowState(loadFlow(address)); setState(EMPTY); setError(''); setDone(false); }, [address]);
+  useEffect(() => { setFlowState(loadFlow(address)); setState(EMPTY); setError(''); setDone(null); }, [address]);
 
   const busy = Boolean(flow) || watch;
   const load = useCallback(async () => {
@@ -131,13 +132,20 @@ export function useLanes({ config, address, nodes, watch, deposit }: {
   const plan = useCallback((goal: GasGoal, sent: FlowState = {}) => nextGasStep({ goal, ledgers, flow: sent, ...state }), [ledgers, state]);
   const step = useMemo(() => (flow ? plan(flow.goal, flow.state) : null), [flow, plan]);
 
+  // A hop the ledgers show credited stays done in the flow once it leaves their windows.
+  useEffect(() => {
+    if (!flow) return;
+    const next = markDone(flow.state, state.moves);
+    if (next !== flow.state) setFlow({ ...flow, state: next });
+  }, [state.moves]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Done: say so for a moment, then forget the flow.
   useEffect(() => {
     if (step?.kind !== 'done') return undefined;
-    setDone(true);
+    setDone(flow?.goal.deposit ? 'gas' : 'move');
     setFlow(null);
     window.dispatchEvent(new Event(GAS_CHANGED_EVENT));
-    const t = window.setTimeout(() => setDone(false), DONE_MS);
+    const t = window.setTimeout(() => setDone(null), DONE_MS);
     return () => window.clearTimeout(t);
   }, [step?.kind, setFlow]);
 
@@ -163,17 +171,21 @@ export function useLanes({ config, address, nodes, watch, deposit }: {
   }, [api, address, flow, step, watch, error, deposit, setFlow]);
 
   if (!config || !address) return null;
-  const start = (goal: GasGoal, forWallets?: string[]) => {
-    setError(''); setDone(false);
-    setFlow({ goal: { ...goal, amount: BigInt(goal.amount).toString() }, state: {}, for: forWallets, at: Date.now() });
+  const start = (goal: GasGoal, forWallets?: string[], first: FlowState = {}) => {
+    setError(''); setDone(null);
+    setFlow({ goal: { ...goal, amount: BigInt(goal.amount).toString() }, state: first, for: forWallets, at: Date.now() });
   };
   return {
     config, held: state.held, accepts: state.accepts, moves: state.moves, flow, step, signing, error, done, start,
     preview: (goal) => (state.accepts ? plan(goal) : null),
     moveAll: (from, to, quantity) => {
       const atoms = quantity ?? state.held[from];
-      if (flow || !atoms || atoms <= 0n || (state.held[from] ?? 0n) < atoms) return false;
-      start({ ledger: to, amount: (state.held[to] ?? 0n) + atoms, deposit: null, prefer: from });
+      if (flow || !atoms || atoms <= 0n || (state.held[from] ?? 0n) < atoms || !state.accepts) return false;
+      // A move follows its own hops, not a balance on `to` that anything else can fill.
+      const route = routeMove({ from, to, quantity: atoms, accepts: state.accepts, lanes: ledgers });
+      if (!route) return false;
+      start({ ledger: to, amount: atoms, deposit: null, move: { from, all: quantity === undefined } }, undefined,
+        { route: route.map((h) => ({ from: h.from, to: h.to, quantity: h.quantity.toString() })) });
       return true;
     },
     retry: () => { setError(''); void load(); },
@@ -189,7 +201,7 @@ type Tone = 'good' | 'warn' | 'bad' | undefined;
 export function flowLabel(lanes: Lanes | null): { text: string; tone?: 'warn' | 'bad' } | null {
   if (!lanes) return null;
   if (lanes.error) return { text: 'Stopped', tone: 'bad' };
-  if (lanes.done) return { text: 'Credited' };
+  if (lanes.done) return { text: lanes.done === 'gas' ? 'Credited' : 'Moved' };
   const s = lanes.step;
   if (!s) return null;
   if (s.kind === 'failed' || s.kind === 'short') return { text: 'Stopped', tone: 'bad' };
@@ -210,13 +222,13 @@ const STAGE = { root: 'Waiting for the root', credit: 'Waiting for credit', done
 /** The flow: one line per message it sent, and one for what comes next. */
 export function FlowSteps({ lanes, decimals, symbol }: { lanes: Lanes; decimals: number; symbol: string }) {
   const { flow, step } = lanes;
-  if (!flow) return lanes.done ? <div className="pwk-gas-done" role="status"><span>Gas credited</span></div> : null;
+  if (!flow) return lanes.done ? <div className="pwk-gas-done" role="status"><span>{lanes.done === 'gas' ? 'Gas credited' : `${symbol} moved`}</span></div> : null;
   const name = (id: string) => lanes.ledger(id)?.name ?? `${id.slice(0, 6)}…`;
   const amount = (q: bigint | string) => `${formatUnits(BigInt(q), decimals, 2)} ${symbol}`;
   const waitingOn = (node: string) => step?.kind === 'wait' && step.stage === 'gas' && step.node === node ? step : null;
   const rows: Array<{ key: string; label: string; state: string; tone: Tone }> = [];
   for (const m of flow.state.sent ?? []) {
-    const stage = lanes.moves.find((p) => p.from === m.from && p.id === m.id)?.stage ?? 'root';
+    const stage = m.done ? 'done' : lanes.moves.find((p) => p.from === m.from && p.id === m.id)?.stage ?? 'root';
     rows.push({ key: `m${m.from}${m.id}`, label: `${name(m.from)} → ${name(m.to)} · ${amount(m.quantity)}`,
       state: STAGE[stage], tone: stage === 'done' ? 'good' : stage === 'rejected' ? 'bad' : 'warn' });
   }

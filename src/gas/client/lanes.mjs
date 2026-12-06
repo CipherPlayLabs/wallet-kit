@@ -40,12 +40,16 @@ export async function readPublished(node, pid, key, { fetch: fetchImpl = globalT
   return value;
 }
 
-/** `{ [to]: [from, ...] }`: which ledgers each active ledger takes moves from, from the root's `bridgeinfo`. */
+/**
+ * `{ [to]: [from, ...] }`: which ledgers each ledger takes moves from, from
+ * the root's `bridgeinfo`. Only a ledger the root marks `active` takes
+ * anything; one with no status is not assumed to.
+ */
 export function acceptsOf(bridgeinfo) {
   const ledgers = bridgeinfo?.ledgers;
   if (!ledgers || typeof ledgers !== 'object') return null;
   return Object.fromEntries(Object.entries(ledgers).map(([id, row]) => [id,
-    (row?.status ?? 'active') === 'active' && Array.isArray(row?.accepts) ? row.accepts.filter((x) => typeof x === 'string') : []]));
+    row?.status === 'active' && Array.isArray(row?.accepts) ? row.accepts.filter((x) => typeof x === 'string') : []]));
 }
 
 const takes = (accepts, to, from) => (accepts?.[to] ?? []).includes(from);
@@ -104,27 +108,51 @@ const covered = (mark, credit) => Boolean(mark) && (credit <= Number(mark.floor 
  *   'rejected'  refused by the root and refunded on the source.
  * `moves`: each source ledger's `lanemoves`; `root`: the root's
  * `ledgermoves`; `info`: each destination's `laneinfo` (its `moveCredit`).
- * A move whose receipt has left the root's window and that the source shows
- * as settled reads 'done'.
+ *
+ * Only a credit id the destination's watermark covers is 'done': an accepted
+ * receipt whose destination could not be read is still 'credit'. A move the
+ * source has already trimmed is read from the root's receipt (it keeps more);
+ * one whose receipt has left the root's window while the source still shows
+ * it settled reads 'done'.
  */
 export function movesOf({ address, moves = {}, root = [], info = {} }) {
-  const receipts = new Map(list(root).filter((r) => r && typeof r.key === 'string').map((r) => [r.key, r]));
+  const receipts = list(root).filter((r) => r && typeof r.key === 'string');
+  const byKey = new Map(receipts.map((r) => [r.key, r]));
   const out = [];
+  const seen = new Set();
+  const stageOf = (receipt, to) => {
+    if (receipt.status === 'rejected') return 'rejected';
+    if (receipt.status !== 'accepted') return 'root';
+    const credit = Number(receipt.creditId);
+    const mark = info[to]?.moveCredit;
+    return Number.isFinite(credit) && covered(mark, credit) ? 'done' : 'credit';
+  };
   for (const [from, rows] of Object.entries(moves)) {
     for (const row of list(rows)) {
       if (!row || row.account !== address || typeof row.id !== 'string' || !ADDRESS.test(String(row.destination))) continue;
+      seen.add(`${from}|${row.id}`);
       const base = { from, to: row.destination, quantity: BigInt(String(row.quantity ?? '0')), id: row.id, at: Number(row.at ?? 0) };
       if (row.status === 'pending') { out.push({ ...base, stage: 'root' }); continue; }
       if (row.status === 'rejected') { out.push({ ...base, stage: 'rejected' }); continue; }
-      const receipt = receipts.get(`${from}|${row.id}`);
-      if (receipt?.status === 'rejected') { out.push({ ...base, stage: 'rejected' }); continue; }
-      const credit = Number(receipt?.creditId);
-      const mark = info[row.destination]?.moveCredit;
-      const stage = receipt?.status === 'accepted' && Number.isFinite(credit) && mark && !covered(mark, credit) ? 'credit' : 'done';
-      out.push({ ...base, stage });
+      const receipt = byKey.get(`${from}|${row.id}`);
+      out.push({ ...base, stage: receipt ? stageOf(receipt, row.destination) : 'done' });
     }
   }
+  for (const r of receipts) {
+    if (r.account !== address || seen.has(r.key) || !ADDRESS.test(String(r.source)) || !ADDRESS.test(String(r.destination))) continue;
+    const id = String(r.moveId ?? r.key.split('|')[1] ?? '');
+    if (!id) continue;
+    out.push({ from: r.source, to: r.destination, quantity: BigInt(String(r.quantity ?? '0')), id,
+      at: Number(r.at ?? 0) < 1e12 ? Number(r.at ?? 0) * 1000 : Number(r.at), stage: stageOf(r, r.destination) });
+  }
   return out.sort((a, b) => b.at - a.at);
+}
+
+/** `flow` with every sent move the ledgers now show credited marked `done`, so it stays done once out of every window. */
+export function markDone(flow, moves) {
+  const sent = list(flow?.sent);
+  if (!sent.some((s) => !s.done && list(moves).some((m) => m.from === s.from && m.id === s.id && m.stage === 'done'))) return flow;
+  return { ...flow, sent: sent.map((s) => (s.done || !list(moves).some((m) => m.from === s.from && m.id === s.id && m.stage === 'done') ? s : { ...s, done: true })) };
 }
 
 /** Moves still on their way: locked on the source, or accepted and not yet credited. */
@@ -180,13 +208,17 @@ const big = (v) => (v === null || v === undefined ? null : BigInt(v));
  * every step and every read, so it re-plans from what is published: a step
  * that stalls is planned around, and a reload starts where things stand.
  *
- *   goal    { ledger, amount, deposit: { node } | null, prefer?: ledger id }
+ *   goal    { ledger, amount, deposit: { node } | null, prefer?: ledger id }, or
+ *           { ledger, amount, deposit: null, move: { from, all? } } for a move of
+ *           `amount` from `from` that follows its own hops (`flow.route`);
+ *           `all`: whatever `from` holds up to `amount`, less any fuel its node needs
  *   ledgers [{ id, node }]: every ledger of the token, on the node that runs it
  *   held    atoms per ledger id (undefined unread, null unreadable)
  *   accepts the root's graph (acceptsOf)
  *   gas     per node: { prices, account }, null where it charges nothing, undefined unread
  *   moves   this wallet's moves as published (movesOf)
- *   flow    what this flow already sent: { sent: [{ from, to, quantity, id, at }],
+ *   flow    what this flow already sent: { route?: [{ from, to, quantity }],
+ *           sent: [{ from, to, quantity, id, at, done? }] (hop i of a route is sent[i]),
  *           fuel: { [node]: { paid, at } }, deposit: { paid, at } | null }
  *
  * Returns one of
@@ -216,6 +248,58 @@ export function nextGasStep({
   const nodeOf = (id) => ledgers.find((l) => l.id === id)?.node;
   const sent = list(flow.sent);
 
+  // Fuel for source ledger `S`'s node when the wallet cannot pay for its move
+  // there: a step, a wait, 'stalled', or null when that node cannot be fuelled from `S`.
+  const fuelFor = (S, node, view, need) => {
+    const fuel = flow.fuel?.[node];
+    if (fuel && !(view?.account && paidIn(view.account, S) > BigInt(fuel.paid))) {
+      return now - Number(fuel.at) <= stallMs ? { kind: 'wait', stage: 'gas', node, stalled: false } : 'stalled';
+    }
+    if (view?.prices?.['pay-order']?.[0] !== S) return null;
+    if (!canWrite(view, { process: S, action: 'Transfer', recipient: view.prices.desk ?? null })) return null;
+    const fuelAtoms = fuelAmount(view.prices, S);
+    if (held[S] === null || held[S] === undefined || big(held[S]) < need + fuelAtoms) return null;
+    return { kind: 'fuel', node, ledger: S, amount: fuelAtoms };
+  };
+
+  // A move of a given quantity follows ITS OWN hops (flow.route), each sent
+  // once the one before it is credited: nothing that lands on the
+  // destination meanwhile can end it early and strand the rest on the way.
+  if (goal.move) {
+    const route = list(flow.route);
+    const of = route.length;
+    if (!of) return { kind: 'wait', stage: 'read' };
+    for (let hop = 0; hop < of; hop += 1) {
+      const h = route[hop];
+      const s = sent[hop];
+      if (!s) {
+        const node = nodeOf(h.from);
+        const view = gas[node];
+        if (held[h.from] === undefined) return { kind: 'wait', stage: 'read' };
+        const have = held[h.from] === null ? null : big(held[h.from]);
+        // Hop 1 carries the quantity asked (with `all`, whatever the source holds, up to it, less any
+        // fuel); every later hop carries what the hop before it actually sent.
+        const asked = hop === 0 ? BigInt(h.quantity) : BigInt(sent[hop - 1].quantity);
+        const q = hop === 0 && goal.move.all && have !== null && have < asked ? have : asked;
+        const ok = canWrite(view, { process: h.from, action: 'Ledger-Move', writes: moveWrites });
+        if (ok === undefined) return { kind: 'wait', stage: 'read' };
+        if (q <= 0n || (have !== null && have < q)) return { kind: 'short', reason: 'insufficient', hop, of };
+        if (ok) return { kind: 'move', from: h.from, to: h.to, quantity: q, node, via: of > 1, hop, of };
+        const spare = hop === 0 && goal.move.all && view?.prices && have !== null ? have - fuelAmount(view.prices, h.from) : q;
+        const f = spare > 0n ? fuelFor(h.from, node, view, spare < q ? spare : q) : null;
+        if (f === 'stalled') return { kind: 'wait', stage: 'gas', node, stalled: true, hop, of };
+        return f ? { ...f, hop, of } : { kind: 'short', reason: 'unpayable', node, hop, of };
+      }
+      if (s.done) continue;
+      const m = list(moves).find((x) => x.from === s.from && x.id === s.id);
+      if (m?.stage === 'rejected') return { kind: 'failed', move: s, hop, of };
+      if (m?.stage === 'done') continue;
+      // Not credited, or not seen: never assumed done.
+      return { kind: 'wait', stage: m?.stage ?? (now - Number(s.at) < UNPUBLISHED_MS ? 'root' : 'credit'), move: m ?? s, hop, of };
+    }
+    return { kind: 'done' };
+  }
+
   // The deposit is paid: done once the desk credits it, and nothing else to plan.
   if (target && flow.deposit) {
     const view = gas[target];
@@ -227,7 +311,7 @@ export function nextGasStep({
   const refused = sent.find((s) => list(moves).some((m) => m.from === s.from && m.id === s.id && m.stage === 'rejected'));
   if (refused) return { kind: 'failed', move: refused };
   const moving = inFlight(moves).filter((m) => nodeOf(m.to))[0]
-    ?? sent.find((s) => !list(moves).some((m) => m.from === s.from && m.id === s.id) && now - Number(s.at) < UNPUBLISHED_MS);
+    ?? sent.find((s) => !s.done && !list(moves).some((m) => m.from === s.from && m.id === s.id) && now - Number(s.at) < UNPUBLISHED_MS);
   if (moving) return { kind: 'wait', stage: moving.stage ?? 'root', move: moving };
 
   if (!accepts || ledgers.some((l) => held[l.id] === undefined) || held[T] === null) return { kind: 'wait', stage: 'read' };
@@ -259,17 +343,9 @@ export function nextGasStep({
     if (ok === undefined) { unread = true; continue; }
     if (ok) return { kind: 'move', from: S, to: route[0].to, quantity: need, node, via: route.length > 1 };
     // This node cannot pay for the move: fuel it from the same ledger (its desk's deposit is free).
-    const fuel = flow.fuel?.[node];
-    if (fuel && !(view?.account && paidIn(view.account, S) > BigInt(fuel.paid))) {
-      if (now - Number(fuel.at) <= stallMs) return { kind: 'wait', stage: 'gas', node, stalled: false };
-      stalled = node;
-      continue;
-    }
-    if (view?.prices?.['pay-order']?.[0] !== S) continue;
-    if (!canWrite(view, { process: S, action: 'Transfer', recipient: view.prices.desk ?? null })) continue;
-    const fuelAtoms = fuelAmount(view.prices, S);
-    if (big(held[S]) < need + fuelAtoms) continue;
-    return { kind: 'fuel', node, ledger: S, amount: fuelAtoms };
+    const f = fuelFor(S, node, view, need);
+    if (f === 'stalled') { stalled = node; continue; }
+    if (f) return f;
   }
   if (stalled) return { kind: 'wait', stage: 'gas', node: stalled, stalled: true };
   if (unread) return { kind: 'wait', stage: 'read' };

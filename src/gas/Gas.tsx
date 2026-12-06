@@ -431,7 +431,7 @@ function TopUp({ node, address, prices, account, process, wallet, deposit, fundU
   const waiting = preview?.kind === 'wait' && (preview.stage === 'root' || preview.stage === 'credit');
   const busyFlow = Boolean(lanes?.flow);
   const flowGoal = lanes?.flow?.goal;
-  const arriving = busyFlow && flowGoal ? BigInt(flowGoal.amount) : 0n;
+  const arriving = busyFlow && flowGoal?.deposit ? BigInt(flowGoal.amount) : 0n;
   const bad = units === null || units <= 0n || !token
     || (several && (!parsed.wallets.length || parsed.bad.length > 0 || parsed.tooMany));
   const invalid = bad || (shortfall && !plan) || busyFlow;
@@ -477,7 +477,7 @@ function TopUp({ node, address, prices, account, process, wallet, deposit, fundU
       </div>
       <div className="pwk-gas-quote">
         <span data-tone={shortfall && !plan && !waiting && !arriving ? 'bad' : undefined}>
-          {arriving ? `${formatUnits(arriving, decimals, 2)} ${symbol} in progress`
+          {busyFlow ? (arriving ? `${formatUnits(arriving, decimals, 2)} ${symbol} in progress` : `${symbol} on its way`)
             : waiting ? `${symbol} on its way`
             : plan ? routeText
             : shortfall ? `Wallet has ${formatUnits(wallet ?? 0n, decimals, 2)} ${symbol}`

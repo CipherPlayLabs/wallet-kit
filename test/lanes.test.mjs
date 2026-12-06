@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  STALL_MS, acceptsOf, fuelAmount, inFlight, ledgerMoveTags, moveIdOf, movesOf, nextGasStep, paidIn, planMove, readPublished, routeMove,
+  STALL_MS, acceptsOf, fuelAmount, inFlight, markDone, ledgerMoveTags, moveIdOf, movesOf, nextGasStep, paidIn, planMove, readPublished, routeMove,
 } from '../src/gas/client/lanes.mjs';
 
 const L1 = '1'.repeat(43), L2 = '2'.repeat(43), L3 = '3'.repeat(43);
@@ -12,10 +12,10 @@ const LANES = [L1, L2, L3];
 const ACCEPTS = { [L1]: [L2], [L2]: [L1], [L3]: [L1] };
 const P = 1_000_000n;
 
-test('the accepts graph comes from the root, and a ledger that is not active takes nothing', () => {
+test('the accepts graph comes from the root, and only a ledger marked active takes anything', () => {
   assert.deepEqual(acceptsOf({ ledgers: {
     [L1]: { accepts: [L2], status: 'active' }, [L2]: { accepts: [L1], status: 'draining' }, [L3]: { accepts: [L1] },
-  } }), { [L1]: [L2], [L2]: [], [L3]: [L1] });
+  } }), { [L1]: [L2], [L2]: [], [L3]: [] });
   assert.equal(acceptsOf(null), null);
 });
 
@@ -63,6 +63,18 @@ test('a move in flight: locked on its source, then accepted but not yet credited
   assert.deepEqual(inFlight(moves).map((m) => m.id).sort(), ['7', '8']);
   // Someone else's move is not mine.
   assert.ok(!moves.some((m) => m.id === '12'));
+});
+
+test('a credit is done only when the destination shows it; a trimmed move is read from the root', () => {
+  const rows = { [L1]: [row('8', 'accepted')] };
+  const receipt = { key: `${L1}|8`, account: ME, source: L1, destination: L3, moveId: '8', quantity: '5000000', status: 'accepted', creditId: '41', at: 1000 };
+  // The destination's laneinfo could not be read: not done.
+  assert.equal(movesOf({ address: ME, moves: rows, root: [receipt], info: {} })[0].stage, 'credit');
+  assert.equal(movesOf({ address: ME, moves: rows, root: [receipt], info: { [L3]: null } })[0].stage, 'credit');
+  // Gone from the source's window: the root's receipt still says where it stands.
+  const fromRoot = movesOf({ address: ME, moves: { [L1]: [] }, root: [receipt], info: { [L3]: { moveCredit: { floor: 50, above: [] } } } });
+  assert.deepEqual(fromRoot.map((m) => [m.from, m.to, m.id, m.stage]), [[L1, L3, '8', 'done']]);
+  assert.equal(movesOf({ address: YOU, moves: {}, root: [receipt] }).length, 0);
 });
 
 // The gas planner (nextGasStep): three nodes, each paid in its own lane, as live.
@@ -163,6 +175,60 @@ test('planner: a move with no deposit (Move here) is done once it arrives, from 
   assert.deepEqual(step({ goal, held: h, gas: gasOf({ w: { [N1]: 100, [N2]: 100 } }) }),
     { kind: 'move', from: L2, to: L1, quantity: 3n * P, node: N2, via: true });
   assert.deepEqual(step({ goal, held: held({ [L3]: 3n * P }), gas: gasOf() }), { kind: 'done' });
+});
+
+// A move of a given quantity (Move here, the bank's lane -> lane) follows its own hops.
+const MOVE = { ledger: L3, amount: 3n * P, deposit: null, move: { from: L2 } };
+const ROUTE = [{ from: L2, to: L1, quantity: String(3n * P) }, { from: L1, to: L3, quantity: String(3n * P) }];
+const follow = (over) => step({ goal: MOVE, gas: gasOf({ w: { [N1]: 100, [N2]: 100 } }), ...over });
+
+test('route: hop 2 is sent only once hop 1 is credited, whatever else lands on the destination', () => {
+  assert.deepEqual(follow({ held: held({ [L2]: 5n * P }), flow: { route: ROUTE } }),
+    { kind: 'move', from: L2, to: L1, quantity: 3n * P, node: N2, via: true, hop: 0, of: 2 });
+  const sent = [{ from: L2, to: L1, quantity: String(3n * P), id: '4', at: 1e9 }];
+  const m = (stage) => [{ from: L2, to: L1, quantity: 3n * P, id: '4', at: 1e9, stage }];
+  // A casino payout puts 9 PUSD on L3 while hop 1 is on its way: still waiting on hop 1, not done.
+  assert.deepEqual(follow({ held: held({ [L3]: 9n * P }), flow: { route: ROUTE, sent }, moves: m('credit') }),
+    { kind: 'wait', stage: 'credit', move: m('credit')[0], hop: 0, of: 2 });
+  // Credited: hop 2 from L1, still sent although L3 already holds more than the amount.
+  assert.deepEqual(follow({ held: held({ [L1]: 3n * P, [L3]: 9n * P }), flow: { route: ROUTE, sent }, moves: m('done') }),
+    { kind: 'move', from: L1, to: L3, quantity: 3n * P, node: N1, via: true, hop: 1, of: 2 });
+  // Both credited: done.
+  const both = [...sent, { from: L1, to: L3, quantity: String(3n * P), id: '6', at: 1e9 }];
+  assert.deepEqual(follow({ held: held({}), flow: { route: ROUTE, sent: both },
+    moves: [...m('done'), { from: L1, to: L3, quantity: 3n * P, id: '6', at: 1e9, stage: 'done' }] }), { kind: 'done' });
+});
+
+test('route: a hop never seen is not assumed done; one marked done stays done out of every window', () => {
+  const sent = [{ from: L2, to: L1, quantity: String(3n * P), id: '4', at: 1e9 - 10 * 60_000 }];
+  assert.deepEqual(follow({ held: held({ [L1]: 3n * P }), flow: { route: ROUTE, sent } }),
+    { kind: 'wait', stage: 'credit', move: sent[0], hop: 0, of: 2 });
+  const marked = markDone({ route: ROUTE, sent }, [{ from: L2, to: L1, quantity: 3n * P, id: '4', at: 0, stage: 'done' }]);
+  assert.equal(marked.sent[0].done, true);
+  assert.equal(follow({ held: held({ [L1]: 3n * P }), flow: marked }).kind, 'move');
+  assert.equal(markDone(marked, []), marked);
+});
+
+test('route: a refused hop fails; a source node that cannot pay is fuelled first; no route read waits', () => {
+  const sent = [{ from: L2, to: L1, quantity: String(3n * P), id: '4', at: 1e9 }];
+  assert.deepEqual(follow({ held: held({}), flow: { route: ROUTE, sent }, moves: [{ from: L2, to: L1, quantity: 3n * P, id: '4', at: 0, stage: 'rejected' }] }),
+    { kind: 'failed', move: sent[0], hop: 0, of: 2 });
+  assert.deepEqual(step({ goal: MOVE, gas: gasOf(), held: held({ [L2]: 5n * P }), flow: { route: ROUTE } }),
+    { kind: 'fuel', node: N2, ledger: L2, amount: 50000n, hop: 0, of: 2 });
+  assert.deepEqual(follow({ held: held({ [L2]: 5n * P }), flow: {} }), { kind: 'wait', stage: 'read' });
+});
+
+test('route: moving everything keeps back the fuel the source node needs, and hop 2 carries what hop 1 sent', () => {
+  const all = { ...MOVE, amount: 12n * P, move: { from: L2, all: true } };
+  const route = [{ from: L2, to: L1, quantity: String(12n * P) }, { from: L1, to: L3, quantity: String(12n * P) }];
+  assert.deepEqual(step({ goal: all, gas: gasOf(), held: held({ [L2]: 12n * P }), flow: { route } }),
+    { kind: 'fuel', node: N2, ledger: L2, amount: 50000n, hop: 0, of: 2 });
+  const fuelled = { route, fuel: { [N2]: { paid: '0', at: 1e9 } } };
+  const gas = gasOf({ b: { [N2]: 50000 }, d: { [N2]: 50000 }, w: { [N1]: 100 } });
+  assert.deepEqual(step({ goal: all, gas, held: held({ [L2]: 12n * P - 50000n }), flow: fuelled }),
+    { kind: 'move', from: L2, to: L1, quantity: 12n * P - 50000n, node: N2, via: true, hop: 0, of: 2 });
+  const sent = [{ from: L2, to: L1, quantity: String(12n * P - 50000n), id: '1', at: 1e9, done: true }];
+  assert.equal(step({ goal: all, gas, held: held({ [L1]: 12n * P - 50000n }), flow: { ...fuelled, sent } }).quantity, 12n * P - 50000n);
 });
 
 test('planner: a node in shadow or without gas charges nothing; unread gas waits', () => {

@@ -4,19 +4,21 @@ export interface Hop { from: string; to: string; quantity: bigint }
 export type MoveStage = 'root' | 'credit' | 'done' | 'rejected';
 export interface PublishedMove { from: string; to: string; quantity: bigint; id: string; at: number; stage: MoveStage }
 export interface GasView { prices: any; account: any }
-export interface SentMove { from: string; to: string; quantity: string; id: string; at: number }
+export interface SentMove { from: string; to: string; quantity: string; id: string; at: number; done?: boolean }
 /** What a flow already sent; kept between steps (and across a reload). */
-export interface FlowState { sent?: SentMove[]; fuel?: Record<string, { paid: string; at: number }>; deposit?: { paid: string; at: number } | null }
-export interface GasGoal { ledger: string; amount: bigint | string; deposit: { node: string } | null; prefer?: string }
+export interface FlowState { route?: Array<{ from: string; to: string; quantity: string }>; sent?: SentMove[]; fuel?: Record<string, { paid: string; at: number }>; deposit?: { paid: string; at: number } | null }
+export interface GasGoal { ledger: string; amount: bigint | string; deposit: { node: string } | null; prefer?: string; move?: { from: string; all?: boolean } }
+/** Which hop of a route a step is about. */
+type Hop = { hop?: number; of?: number };
 export type GasStep =
-  | { kind: 'move'; from: string; to: string; quantity: bigint; node: string; via: boolean }
-  | { kind: 'fuel'; node: string; ledger: string; amount: bigint }
+  | ({ kind: 'move'; from: string; to: string; quantity: bigint; node: string; via: boolean } & Hop)
+  | ({ kind: 'fuel'; node: string; ledger: string; amount: bigint } & Hop)
   | { kind: 'deposit'; node: string; ledger: string; amount: bigint }
-  | { kind: 'wait'; stage: 'root' | 'credit'; move: PublishedMove | SentMove }
-  | { kind: 'wait'; stage: 'gas'; node: string; stalled: boolean }
+  | ({ kind: 'wait'; stage: 'root' | 'credit'; move: PublishedMove | SentMove } & Hop)
+  | ({ kind: 'wait'; stage: 'gas'; node: string; stalled: boolean } & Hop)
   | { kind: 'wait'; stage: 'read' }
-  | { kind: 'failed'; move: SentMove }
-  | { kind: 'short'; reason: 'nothing' | 'insufficient' | 'unpayable'; node?: string }
+  | ({ kind: 'failed'; move: SentMove } & Hop)
+  | ({ kind: 'short'; reason: 'nothing' | 'insufficient' | 'unpayable'; node?: string } & Hop)
   | { kind: 'done' };
 
 export const UNPUBLISHED_MS: number;
@@ -36,6 +38,7 @@ export function routeMove(args: { from: string; to: string; quantity: bigint | s
 export function planMove(args: { held: Record<string, bigint>; to: string; need: bigint; accepts: Accepts | null }): { from: string; hops: Hop[] } | null;
 export function movesOf(args: { address: string; moves?: Record<string, unknown>; root?: unknown; info?: Record<string, { moveCredit?: { floor: number; above: number[] } } | null | undefined> }): PublishedMove[];
 export function inFlight(moves: PublishedMove[]): PublishedMove[];
+export function markDone<T extends FlowState>(flow: T, moves: PublishedMove[]): T;
 export function paidIn(account: unknown, token: string): bigint;
 export function moveIdOf(reply: unknown): string;
 export function ledgerMoveTags(args: { to: string; quantity: bigint | string | number }): Array<{ name: string; value: string }>;

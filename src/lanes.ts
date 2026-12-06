@@ -16,7 +16,7 @@
 import { getWallet } from './ao-wallet';
 import { depositGas, readGasAccount, readGasPrices } from './gas/client/gas.mjs';
 import {
-  acceptsOf, ledgerMoveTags, moveIdOf, movesOf, nextGasStep, paidIn, readPublished, routeMove,
+  acceptsOf, ledgerMoveTags, markDone, moveIdOf, movesOf, nextGasStep, paidIn, readPublished, routeMove,
   type Accepts, type FlowState, type GasGoal, type GasStep, type GasView, type MoveStage, type PublishedMove, type SentMove,
 } from './gas/client/lanes.mjs';
 import { sendAndReply } from './gas/client/transport.mjs';
@@ -37,6 +37,16 @@ export interface LanesOptions {
   /** Signs every write; default the connected AO wallet. */
   signer?: () => Signer | null;
   fetch?: typeof fetch;
+}
+
+/** Where one hop of `send` stands. */
+export interface SendStep {
+  hop: number;
+  of: number;
+  /** signing: the wallet is asked; fuel / gas: the source node is being fuelled and credited; root / credit: on its way; done: credited. */
+  stage: 'signing' | 'fuel' | 'gas' | 'root' | 'credit' | 'done';
+  move?: SentMove | PublishedMove;
+  node?: string;
 }
 
 /** Everything `nextGasStep` reads, but the flow. */
@@ -209,13 +219,58 @@ export function createLanes(options: LanesOptions) {
     }): Promise<{ step: GasStep; flow: FlowState }> {
       for (;;) {
         signal?.throwIfAborted();
-        const { step } = await api.plan({ address, goal, flow });
+        const { state, step } = await api.plan({ address, goal, flow });
+        flow = markDone(flow, state.moves);
         onStep?.(step, flow);
         if (step.kind === 'done' || step.kind === 'short' || step.kind === 'failed') return { step, flow };
         if (step.kind === 'move' || step.kind === 'fuel' || step.kind === 'deposit') {
           flow = await api.run(step, { address, flow, signer, deposit });
           onStep?.(step, flow);
           continue;
+        }
+        await sleep(everyMs, signal);
+      }
+    },
+
+    /**
+     * Move `quantity` from ledger `from` to ledger `to` and follow it to the
+     * end: route it (through a ledger both ends accept where it must), sign
+     * hop 1 on its source's own node, follow it until the destination shows
+     * the credit, then hop 2, fuelling a source node first where the wallet
+     * cannot pay for its write. Follows its OWN moves: nothing else landing
+     * on `to` ends it. Resolves with every hop sent; throws when the root
+     * refuses a hop (refunded on its source) or the wallet cannot pay.
+     */
+    async send({ from, to, quantity, address, onStep, signal, signer, everyMs = FUND_MS }: {
+      from: string; to: string; quantity: bigint; address?: string; signal?: AbortSignal; everyMs?: number; signer?: Signer;
+      onStep?: (step: SendStep) => void;
+    }): Promise<{ hops: SentMove[] }> {
+      const who = address ?? await (getWallet()?.getActiveAddress() ?? Promise.resolve(null));
+      if (!who) throw new Error('Connect a wallet first.');
+      const route = api.route(from, to, quantity, await api.accepts(true));
+      if (!route) throw new Error(`No route from ${ledger(from)?.name ?? from} to ${ledger(to)?.name ?? to}.`);
+      const goal: GasGoal = { ledger: to, amount: quantity, deposit: null, move: { from } };
+      let flow: FlowState = { route: route.map((h) => ({ from: h.from, to: h.to, quantity: h.quantity.toString() })) };
+      const of = route.length;
+      const told = new Set<number>();
+      for (;;) {
+        signal?.throwIfAborted();
+        const { state, step } = await api.plan({ address: who, goal, flow });
+        flow = markDone(flow, state.moves);
+        (flow.sent ?? []).forEach((s, hop) => { if (s.done && !told.has(hop)) { told.add(hop); onStep?.({ hop, of, stage: 'done', move: s }); } });
+        if (step.kind === 'done') return { hops: flow.sent ?? [] };
+        if (step.kind === 'failed') throw new Error(`The root refused the move; it is back on ${ledger(step.move.from)?.name ?? 'its ledger'}.`);
+        if (step.kind === 'short') {
+          throw new Error(step.reason === 'unpayable' ? `Gas is needed on ${step.node ?? 'a node'} and cannot be paid from this ledger.` : 'Not enough to move.');
+        }
+        const hop = 'hop' in step && typeof step.hop === 'number' ? step.hop : (flow.sent ?? []).length;
+        if (step.kind === 'move' || step.kind === 'fuel') {
+          onStep?.({ hop, of, stage: step.kind === 'move' ? 'signing' : 'fuel', node: step.node });
+          flow = await api.run(step, { address: who, flow, signer });
+          continue;
+        }
+        if (step.kind === 'wait' && step.stage !== 'read') {
+          onStep?.(step.stage === 'gas' ? { hop, of, stage: 'gas', node: step.node } : { hop, of, stage: step.stage, move: step.move });
         }
         await sleep(everyMs, signal);
       }
