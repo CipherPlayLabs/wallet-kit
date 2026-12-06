@@ -195,7 +195,7 @@ export function createLanes(options: LanesOptions) {
         } else {
           await api.deposit({ node: step.node, amount: step.amount, forWallets: forThem, signer });
         }
-        const paid = { paid: before, at: Date.now() };
+        const paid = { paid: before, at: Date.now(), amount: step.amount.toString() };
         return step.kind === 'fuel' ? { ...flow, fuel: { ...(flow.fuel ?? {}), [step.node]: paid } } : { ...flow, deposit: paid };
       }
       return flow;

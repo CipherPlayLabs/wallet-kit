@@ -313,3 +313,17 @@ test('a node that refused the wallet a write: its welcome not yet granted counts
   assert.equal(after.kind, 'fuel');
   assert.equal(after.node, N1);
 });
+
+test('live graph (2026-12-06): L1 -> L3 is one Ledger-Move straight to L3, and the planner plans just that', () => {
+  // The root's bridgeinfo as read live: L1 <- L2, L2 <- L1, L3 <- L1.
+  const live = acceptsOf({ ledgers: {
+    [L1]: { accepts: [L2], status: 'active' }, [L2]: { accepts: [L1], status: 'active' }, [L3]: { accepts: [L1], status: 'active' },
+  } });
+  assert.deepEqual(routeMove({ from: L1, to: L3, quantity: 25n * P, accepts: live, lanes: LANES }), [{ from: L1, to: L3, quantity: 25n * P }]);
+  const s = step({ accepts: live, held: held({ [L1]: 30n * P }), gas: gasOf({ w: { [N1]: 100 } }) });
+  assert.equal(s.kind, 'move');
+  assert.equal(s.from, L1);
+  assert.equal(s.to, L3);
+  assert.equal(s.via, false);
+  assert.deepEqual(ledgerMoveTags({ to: s.to, quantity: s.quantity }).find((t) => t.name === 'Destination').value, L3);
+});

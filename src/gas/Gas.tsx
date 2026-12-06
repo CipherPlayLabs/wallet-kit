@@ -245,8 +245,9 @@ export function Gas({ node: siteNode, nodes: declared, desk, deposit: siteDeposi
 
   const lanesNow = useRef({ lanes, payId });
   lanesNow.current = { lanes, payId };
+  const moving = flowLabel(lanes);
   const menu = useMemo<GasMenu>(() => ({
-    summary,
+    summary, status: moving,
     open: () => { setFocus(null); setOpen(true); },
     move: (from, quantity) => {
       const { lanes: l, payId: to } = lanesNow.current;
@@ -256,9 +257,13 @@ export function Gas({ node: siteNode, nodes: declared, desk, deposit: siteDeposi
       setOpen(true);
       return started;
     },
-  }), [JSON.stringify(all)]); // eslint-disable-line react-hooks/exhaustive-deps
+  }), [JSON.stringify(all), moving?.text, moving?.tone]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const moving = flowLabel(lanes);
+  // A flow the wallet started asks for its next signature as soon as that step is ready: the
+  // dialog opens (it signs only while open), so nobody has to come back for it.
+  const needsSign = Boolean(lanes?.flow && !lanes.error && lanes.step
+    && (lanes.step.kind === 'move' || lanes.step.kind === 'fuel' || lanes.step.kind === 'deposit'));
+  useEffect(() => { if (needsSign) setOpen(true); }, [needsSign]);
   useWalletExtension('gas', address ? {
     items: [{
       id: 'gas', label: 'Gas', icon: Glyph.bolt, order: 100, run: menu.open,
@@ -661,9 +666,9 @@ export function GasGate({ children, chain = 'ao' }: { children?: ReactNode; chai
           <button type="button" className="pwk-btn pwk-btn-primary" onClick={() => kit.open(chain)}>Connect wallet</button>
         ) : (
           <>
-            <p>No gas</p>
+            <p data-tone={menu?.status ? 'warn' : 'bad'}>{menu?.status?.text ?? 'No gas'}</p>
             {empty.map((n) => <div className="pwk-gas-row" key={n.node}><span>{n.host}</span><strong data-tone="bad">0 actions</strong></div>)}
-            <button type="button" className="pwk-btn pwk-btn-primary" onClick={() => menu?.open()}>Pay for gas</button>
+            <button type="button" className="pwk-btn pwk-btn-primary" onClick={() => menu?.open()}>{menu?.status ? 'Open' : 'Pay for gas'}</button>
           </>
         )}
       </section>

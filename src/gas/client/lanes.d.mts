@@ -7,7 +7,7 @@ export interface PublishedMove { from: string; to: string; quantity: bigint; id:
 export interface GasView { prices: any; account: any; noWelcome?: boolean }
 export interface SentMove { from: string; to: string; quantity: string; id: string; at: number; done?: boolean }
 /** What a flow already sent; kept between steps (and across a reload). */
-export interface FlowState { route?: Array<{ from: string; to: string; quantity: string }>; sent?: SentMove[]; fuel?: Record<string, { paid: string; at: number }>; deposit?: { paid: string; at: number } | null }
+export interface FlowState { route?: Array<{ from: string; to: string; quantity: string }>; sent?: SentMove[]; fuel?: Record<string, { paid: string; at: number; amount?: string }>; deposit?: { paid: string; at: number; amount?: string } | null }
 export interface GasGoal { ledger: string; amount: bigint | string; deposit: { node: string } | null; prefer?: string; move?: { from: string; all?: boolean } }
 /** Which hop of a route a step is about. */
 type Hop = { hop?: number; of?: number };

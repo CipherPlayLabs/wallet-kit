@@ -223,6 +223,11 @@ export function useLanes({ config, address, nodes, watch, deposit, noWelcome = {
 }
 
 const hostOf = (node: string) => { try { return new URL(node).host; } catch { return node; } };
+/** An amount as the wallet is asked to sign it: at least two decimals, every one that is not zero ("25.00 PUSD", "0.004 PUSD"). */
+export function money(q: bigint | string, decimals: number, symbol: string) {
+  const [whole, frac = ''] = formatUnits(BigInt(q), decimals, decimals).split('.');
+  return `${whole}.${frac.padEnd(2, '0')} ${symbol}`;
+}
 type Tone = 'good' | 'warn' | 'bad' | undefined;
 
 /** What the gas row says while a flow runs, or null. */
@@ -252,25 +257,27 @@ export function FlowSteps({ lanes, decimals, symbol }: { lanes: Lanes; decimals:
   const { flow, step } = lanes;
   if (!flow) return lanes.done ? <div className="pwk-gas-done" role="status"><span>{lanes.done === 'gas' ? 'Gas credited' : `${symbol} moved`}</span></div> : null;
   const name = (id: string) => lanes.ledger(id)?.name ?? `${id.slice(0, 6)}…`;
-  const amount = (q: bigint | string) => `${formatUnits(BigInt(q), decimals, 2)} ${symbol}`;
+  const amount = (q: bigint | string) => money(q, decimals, symbol);
+  const moveLabel = (from: string, to: string, q: bigint | string) => `Move ${amount(q)} ${name(from)} → ${name(to)}`;
+  const gasLabel = (node: string, q?: bigint | string) => `Gas ${q === undefined ? '' : `${amount(q)} `}on ${hostOf(node)}`;
   const waitingOn = (node: string) => step?.kind === 'wait' && step.stage === 'gas' && step.node === node ? step : null;
   const rows: Array<{ key: string; label: string; state: string; tone: Tone }> = [];
   for (const m of flow.state.sent ?? []) {
     const stage = m.done ? 'done' : lanes.moves.find((p) => p.from === m.from && p.id === m.id)?.stage ?? 'root';
-    rows.push({ key: `m${m.from}${m.id}`, label: `${name(m.from)} → ${name(m.to)} · ${amount(m.quantity)}`,
+    rows.push({ key: `m${m.from}${m.id}`, label: moveLabel(m.from, m.to, m.quantity),
       state: STAGE[stage], tone: stage === 'done' ? 'good' : stage === 'rejected' ? 'bad' : 'warn' });
   }
   for (const node of Object.keys(flow.state.fuel ?? {})) {
     const w = waitingOn(node);
-    rows.push({ key: `f${node}`, label: `Gas on ${hostOf(node)}`,
+    rows.push({ key: `f${node}`, label: gasLabel(node, flow.state.fuel?.[node]?.amount),
       state: w ? (w.stalled ? 'Waiting for credit · slow' : 'Waiting for credit') : 'Done', tone: w ? 'warn' : 'good' });
   }
   if (flow.state.deposit && flow.goal.deposit) {
     const w = waitingOn(flow.goal.deposit.node);
-    rows.push({ key: 'd', label: `Gas deposit · ${hostOf(flow.goal.deposit.node)} · ${amount(flow.goal.amount)}`, state: w?.stalled ? 'Waiting for credit · slow' : 'Waiting for credit', tone: 'warn' });
+    rows.push({ key: 'd', label: gasLabel(flow.goal.deposit.node, flow.goal.amount), state: w?.stalled ? 'Waiting for credit · slow' : 'Waiting for credit', tone: 'warn' });
   }
   const queued = (flow.queue ?? []).flatMap((g, i) => (g.deposit
-    ? [{ key: `q${i}`, label: `Gas deposit · ${hostOf(g.deposit.node)} · ${amount(g.amount)}`, state: 'Next' }] : []));
+    ? [{ key: `q${i}`, label: gasLabel(g.deposit.node, g.amount), state: 'Next' }] : []));
   const act = lanes.signing ? 'Sign in wallet' : lanes.error ? 'Stopped' : 'Ready';
   const actTone: Tone = lanes.error ? 'bad' : 'warn';
   let next: { label: string; state: string; tone: Tone } | null = null;
@@ -279,9 +286,9 @@ export function FlowSteps({ lanes, decimals, symbol }: { lanes: Lanes; decimals:
     const prices = lanes.gas[node]?.prices;
     return prices && freeWrite(prices, { process: ledger, action: 'Transfer', recipient: prices.desk ?? null }) ? 'free' : '1 action';
   };
-  if (step?.kind === 'move') next = { label: `${name(step.from)} → ${name(step.to)} · ${amount(step.quantity)} · 1 action on ${hostOf(step.node)}`, state: act, tone: actTone };
-  else if (step?.kind === 'fuel') next = { label: `Gas on ${hostOf(step.node)} · ${amount(step.amount)} · ${cost(step.node, step.ledger)}`, state: act, tone: actTone };
-  else if (step?.kind === 'deposit') next = { label: `Gas deposit · ${hostOf(step.node)} · ${amount(step.amount)} · ${cost(step.node, step.ledger)}`, state: act, tone: actTone };
+  if (step?.kind === 'move') next = { label: `${moveLabel(step.from, step.to, step.quantity)} · 1 action on ${hostOf(step.node)}`, state: act, tone: actTone };
+  else if (step?.kind === 'fuel') next = { label: `${gasLabel(step.node, step.amount)} · ${cost(step.node, step.ledger)}`, state: act, tone: actTone };
+  else if (step?.kind === 'deposit') next = { label: `${gasLabel(step.node, step.amount)} · ${cost(step.node, step.ledger)}`, state: act, tone: actTone };
   else if (step?.kind === 'wait' && (step.stage === 'root' || step.stage === 'credit') && !rows.length) {
     next = { label: `${symbol} on its way`, state: STAGE[step.stage], tone: 'warn' };
   } else if (step?.kind === 'short') {
@@ -329,7 +336,7 @@ export function LanesCard({ lanes, to, decimals, symbol }: { lanes: Lanes; to: s
       })}
       {coming.map((m) => (
         <div className="pwk-gas-row" key={`${m.from}|${m.id}`}>
-          <span>{lanes.ledger(m.from)?.name ?? 'Ledger'} → {lanes.ledger(m.to)?.name ?? 'here'} · {formatUnits(m.quantity, decimals, 2)}</span>
+          <span>Move {money(m.quantity, decimals, symbol)} {lanes.ledger(m.from)?.name ?? 'Ledger'} → {lanes.ledger(m.to)?.name ?? 'here'}</span>
           <strong data-tone="warn">{STAGE[m.stage]}</strong>
         </div>
       ))}

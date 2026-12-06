@@ -23,6 +23,8 @@ export interface GasSummary {
 
 export interface GasMenu {
   summary: GasSummary | null;
+  /** Where a running gas flow stands ("Moving PUSD", "Sign in wallet"), or null. */
+  status: { text: string; tone?: 'warn' | 'bad' } | null;
   open(): void;
   /**
    * Move `quantity` (default: everything) the wallet holds on ledger `from` to
