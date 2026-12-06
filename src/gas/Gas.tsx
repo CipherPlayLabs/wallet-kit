@@ -72,7 +72,8 @@ export interface GasConfig {
 export interface GasProps extends GasConfig { children?: ReactNode }
 
 type Focus = { node: string; process: string | null; required: boolean; need: number | null; unpayable: string[] };
-type Read = { desk: boolean; account: GasAccount | null; prices: GasPrices | null };
+/** One node's gas for the wallet. `noWelcome`: it refused the wallet a write, so a welcome not yet granted is not counted. */
+type Read = { desk: boolean; account: GasAccount | null; prices: GasPrices | null; noWelcome?: boolean };
 
 const SUMMARY_MS = 30_000;
 const DIALOG_MS = 15_000;
@@ -121,51 +122,28 @@ function modeOf(read: Read | null | undefined): GasSummary['mode'] {
 
 function actionsOf(read: Read | null | undefined, process: string | null): number | null {
   if (!read?.account || !read.prices || read.account.mode !== 'enforce') return null;
-  return gasActions(read.account, read.prices, { process })?.total ?? null;
+  return gasActions(read.account, read.prices, { process, pending: !read.noWelcome })?.total ?? null;
 }
 
-/** Poll `node` for `address` while `enabled`, and again whenever a deposit lands. */
-function useGasRead(desk: GasConfig['desk'], node: string, address: string | null, everyMs: number, enabled: boolean) {
-  const [read, setRead] = useState<Read | null | undefined>(undefined);
-  const [error, setError] = useState('');
-  const live = useRef(0);
-
-  const load = useCallback(async () => {
-    if (!address || !enabled) return;
-    const ticket = ++live.current;
-    try {
-      const next = await readGas(desk, node, address);
-      if (ticket === live.current) { setRead(next); setError(''); }
-    } catch (err) {
-      if (ticket === live.current) setError(messageOf(err));
-    }
-  }, [desk, node, address, enabled]);
-
-  useEffect(() => { setRead(undefined); setError(''); }, [node, address]);
-  useEffect(() => {
-    if (!address || !enabled) return undefined;
-    void load();
-    const timer = window.setInterval(() => { if (document.visibilityState !== 'hidden') void load(); }, everyMs);
-    const again = () => { void load(); };
-    window.addEventListener(GAS_CHANGED_EVENT, again);
-    return () => { window.clearInterval(timer); window.removeEventListener(GAS_CHANGED_EVENT, again); };
-  }, [load, address, enabled, everyMs]);
-
-  return { read, error, reload: load };
-}
-
-/** Poll every node in `nodes` for `address` (the menu's summary of each). */
+/**
+ * Poll every node in `nodes` for `address`, and again whenever a deposit
+ * lands. The one read behind the menu, the gate and the dialog, so they agree.
+ */
 function useGasReads(desk: GasConfig['desk'], nodes: string[], address: string | null, everyMs: number) {
   const [reads, setReads] = useState<Record<string, Read | null | undefined>>({});
+  const [error, setError] = useState('');
   const live = useRef(0);
   const key = nodes.join('|');
   const load = useCallback(async () => {
     if (!address) return;
     const ticket = ++live.current;
-    const pairs = await Promise.all(nodes.map(async (n) => [n, await readGas(desk, n, address).catch(() => null)] as const));
-    if (ticket === live.current) setReads(Object.fromEntries(pairs));
+    let failed = '';
+    const pairs = await Promise.all(nodes.map(async (n) => {
+      try { return [n, await readGas(desk, n, address)] as const; } catch (err) { failed = messageOf(err); return [n, null] as const; }
+    }));
+    if (ticket === live.current) { setReads(Object.fromEntries(pairs)); setError(failed); }
   }, [desk, key, address]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { setReads({}); }, [key, address]);
+  useEffect(() => { setReads({}); setError(''); }, [key, address]);
   useEffect(() => {
     if (!address) return undefined;
     void load();
@@ -174,7 +152,7 @@ function useGasReads(desk: GasConfig['desk'], nodes: string[], address: string |
     window.addEventListener(GAS_CHANGED_EVENT, again);
     return () => { window.clearInterval(timer); window.removeEventListener(GAS_CHANGED_EVENT, again); };
   }, [load, address, everyMs]);
-  return reads;
+  return { reads, error, reload: load };
 }
 
 type Site = GasNode & { want: number };
@@ -192,6 +170,20 @@ function summaryOf(n: Site, read: Read | null | undefined, process: string | nul
 function worst(all: GasSummary[]): GasSummary | null {
   const rank = (s: GasSummary) => (s.actions === 0 ? 0 : s.low ? 1 : s.mode === 'enforce' ? 2 : 3);
   return [...all].sort((a, b) => rank(a) - rank(b) || (a.actions ?? Infinity) - (b.actions ?? Infinity))[0] ?? null;
+}
+
+/** A node's refusal is remembered for a day (its welcome limits are per day), per wallet. */
+const REFUSED_MS = 24 * 60 * 60_000;
+const refusedKey = (address: string) => `pwk:gas-refused:${address}`;
+function loadRefused(address: string | null): Record<string, number> {
+  if (!address) return {};
+  try {
+    const all = JSON.parse(window.localStorage.getItem(refusedKey(address)) ?? '{}') as Record<string, number>;
+    return Object.fromEntries(Object.entries(all).filter(([, at]) => Date.now() - Number(at) < REFUSED_MS));
+  } catch { return {}; }
+}
+function saveRefused(address: string, refused: Record<string, number>) {
+  try { window.localStorage.setItem(refusedKey(address), JSON.stringify(refused)); } catch { /* private mode */ }
 }
 
 /** The kit's own deposit: signed by the connected AO wallet, sent to the node it pays. */
@@ -212,11 +204,24 @@ export function Gas({ node: siteNode, nodes: declared, desk, deposit: siteDeposi
   const links = { bridge: fund?.bridge ?? fundUrl, trade: fund?.trade };
 
   const nodes = useMemo(() => sites.map((s) => s.node), [sites]);
-  const reads = useGasReads(desk, nodes, address, SUMMARY_MS);
+  // Nodes that refused this wallet a write: a welcome they have not granted is not counted there.
+  const [refused, setRefusedState] = useState<Record<string, number>>({});
+  useEffect(() => { setRefusedState(loadRefused(address)); }, [address]);
+  const refuse = useCallback((at: string) => setRefusedState((prev) => {
+    if (prev[at] || !address) return prev;
+    const next = { ...prev, [at]: Date.now() };
+    saveRefused(address, next);
+    return next;
+  }), [address]);
+  const extra = focus && !nodes.includes(focus.node) ? focus.node : null;
+  const readNodes = useMemo(() => (extra ? [...nodes, extra] : nodes), [nodes, extra]);
+  const gasRead = useGasReads(desk, readNodes, address, open ? DIALOG_MS : SUMMARY_MS);
+  const reads = useMemo(() => Object.fromEntries(Object.entries(gasRead.reads)
+    .map(([n, r]) => [n, r && refused[n] ? { ...r, noWelcome: true } : r])), [gasRead.reads, refused]);
   const first = reads[node];
   const payId = first?.prices?.['pay-order']?.[0] ?? null;
   const token = first?.prices ? payToken(first.prices) : null;
-  const lanes = useLanes({ config: lanesConfig, address, nodes, watch: open, deposit: siteDeposit });
+  const lanes = useLanes({ config: lanesConfig, address, nodes, watch: open, deposit: siteDeposit, noWelcome: refused, onRefused: refuse });
   const all = address ? sites.map((s) => summaryOf(s, reads[s.node], siteProcess)) : [];
   const top = worst(all);
   const summary: GasSummary | null = address && top ? { ...top, nodes: all } : null;
@@ -225,15 +230,17 @@ export function Gas({ node: siteNode, nodes: declared, desk, deposit: siteDeposi
   useEffect(() => {
     const onRequired = (event: Event) => {
       const err = (event as CustomEvent<{ node?: string | null; process?: string | null; limit?: number | null; unpayable?: string[] } | undefined>).detail;
+      const at = clean(err?.node || node);
+      refuse(at);
       setFocus({
-        node: clean(err?.node || node), process: err?.process ?? null, required: true,
+        node: at, process: err?.process ?? null, required: true,
         need: err?.limit ?? null, unpayable: err?.unpayable ?? [],
       });
       setOpen(true);
     };
     window.addEventListener(GAS_REQUIRED_EVENT, onRequired);
     return () => window.removeEventListener(GAS_REQUIRED_EVENT, onRequired);
-  }, [node]);
+  }, [node, refuse]);
   useEffect(() => { if (!address) setOpen(false); }, [address]);
 
   const lanesNow = useRef({ lanes, payId });
@@ -277,7 +284,7 @@ export function Gas({ node: siteNode, nodes: declared, desk, deposit: siteDeposi
           process={focus?.process ?? siteProcess} deposit={deposit} links={links}
           onConnect={() => kit.open(chain)}
           tabs={tabs.length > 1 ? tabs : []} onPick={(n) => { setFocus(null); setPicked(n); }}
-          sites={sites} reads={reads}
+          sites={sites} reads={reads} read={reads[target]} error={gasRead.error} reload={gasRead.reload}
         />
       )}
     </GasMenuContext.Provider>
@@ -293,17 +300,17 @@ function gasLabel(summary: GasSummary | null): string {
 
 type Links = { bridge?: string; trade?: string };
 
-function GasDialog({ open, onClose, theme, logo, appName, desk, node, address, required, need, unpayable, process, deposit, links, onConnect, lanes, tabs, onPick, sites, reads }: {
+function GasDialog({ open, onClose, theme, logo, appName, node, address, required, need, unpayable, process, deposit, links, onConnect, lanes, tabs, onPick, sites, reads, read, error, reload }: {
   open: boolean; onClose(): void; theme?: Parameters<typeof themeStyle>[0]; logo?: ReactNode | string; appName: string;
   lanes: Lanes | null;
   desk: GasConfig['desk']; node: string; address: string | null; required: boolean; process: string | null;
   need: number | null; unpayable: string[];
   deposit: NonNullable<GasProps['deposit']>; links: Links; onConnect(): void;
   tabs: GasSummary[]; onPick(node: string): void; sites: Site[]; reads: Record<string, Read | null | undefined>;
+  read: Read | null | undefined; error: string; reload(): Promise<void>;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
-  const { read, error, reload } = useGasRead(desk, node, address, DIALOG_MS, open);
   const [wallet, setWallet] = useState<bigint | null>(null);
   const payId = read?.prices?.['pay-order']?.[0] ?? null;
 
@@ -429,7 +436,7 @@ function NodeCard({ node, read, process, required, need = null, unpayable = [] }
 
 function BalanceCard({ read, process, required }: { read: Read; process: string | null; required: boolean }) {
   const { account, prices } = read as { account: GasAccount; prices: GasPrices };
-  const actions = gasActions(account, prices, { process });
+  const actions = gasActions(account, prices, { process, pending: !read.noWelcome });
   const total = actions?.total ?? 0;
   const out = total <= 0;
   const low = !out && total <= LOW;
@@ -440,7 +447,7 @@ function BalanceCard({ read, process, required }: { read: Read; process: string 
   const own = BigInt(Math.max(0, Math.trunc(Number((payId && account.balances?.[payId]?.balance) ?? 0))));
   const granted = Number(account.welcome?.granted ?? 0);
   const left = Number(account.welcome?.left ?? 0);
-  const offered = Number((prices as { welcome?: { writes?: number } }).welcome?.writes ?? 0);
+  const offered = read.noWelcome ? 0 : Number((prices as { welcome?: { writes?: number } }).welcome?.writes ?? 0);
   const held = Number((account.chain as { held?: number } | undefined)?.held ?? 0);
   const tone = out ? 'bad' : low ? 'warn' : 'good';
   return (

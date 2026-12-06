@@ -187,7 +187,7 @@ export function canWrite(view, { process, action, recipient = null, writes = 1 }
   if (view === undefined) return undefined;
   if (!view || !view.prices || !view.account || view.account.mode !== 'enforce') return true;
   if (freeWrite(view.prices, { process, action, recipient })) return true;
-  const actions = gasActions(view.account, view.prices, { process });
+  const actions = gasActions(view.account, view.prices, { process, pending: !view.noWelcome });
   return !actions || actions.total >= writes;
 }
 
@@ -377,7 +377,7 @@ export function fundNodes({ nodes, gas = {}, held = {}, amount, first = null }) 
     if (!view?.prices || !view.account || view.account.mode !== 'enforce') continue;
     const ledger = view.prices['pay-order']?.[0];
     if (!ledger) continue;
-    const left = gasActions(view.account, view.prices, {})?.total ?? 0;
+    const left = gasActions(view.account, view.prices, { pending: !view.noWelcome })?.total ?? 0;
     if (left < Math.max(1, Number(want) || 0)) short.push({ node, ledger, left });
   }
   short.sort((x, y) => (x.node === first ? -1 : y.node === first ? 1 : x.left - y.left));

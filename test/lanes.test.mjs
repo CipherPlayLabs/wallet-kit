@@ -300,3 +300,16 @@ test('a wallet the node has not granted its welcome yet counts the welcome write
   assert.equal(gasActions({ mode: 'enforce', balances: {}, welcome: { granted: 100, left: 0 } }, p).total, 0);
   assert.equal(gasActions({ mode: 'enforce', balances: {}, welcome: { granted: 100, left: 7 } }, p).total, 7);
 });
+
+test('a node that refused the wallet a write: its welcome not yet granted counts for nothing, and the planner fuels it', async () => {
+  const { gasActions } = await import('../src/gas/client/gas.mjs');
+  const p = { ...prices(L1, N1), welcome: { writes: 100 } };
+  const fresh = { mode: 'enforce', balances: {}, welcome: { granted: 0, left: 0 }, 'grants-received': [] };
+  assert.equal(gasActions(fresh, p, { pending: false }).total, 0);
+  // PUSD on L1, a node that has not granted its welcome: the move goes straight out, until the node refuses it.
+  const gas = { ...gasOf(), [N1]: { prices: p, account: fresh } };
+  assert.equal(step({ held: held({ [L1]: 5n * P }), gas }).kind, 'move');
+  const after = step({ held: held({ [L1]: 5n * P }), gas: { ...gas, [N1]: { ...gas[N1], noWelcome: true } } });
+  assert.equal(after.kind, 'fuel');
+  assert.equal(after.node, N1);
+});

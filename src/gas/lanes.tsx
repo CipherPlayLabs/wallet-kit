@@ -11,7 +11,7 @@
  * asks the wallet to sign while the gas dialog is open.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { GAS_CHANGED_EVENT } from './client/gas.mjs';
+import { GAS_CHANGED_EVENT, isGasRequired } from './client/gas.mjs';
 import { formatUnits } from './client/gas-view.mjs';
 import { freeWrite, inFlight, markDone, nextGasStep, routeMove, type Accepts, type FlowState, type GasGoal, type GasStep, type PublishedMove } from './client/lanes.mjs';
 import { createLanes, type LaneState, type Ledger, type Signer } from '../lanes';
@@ -89,9 +89,12 @@ function saveFlow(address: string, flow: Flow | null) {
  * ledger's (the site's). `watch` (the dialog is open) reads often and lets
  * the flow sign; `deposit` is the site's own deposit, if it sends one.
  */
-export function useLanes({ config, address, nodes, watch, deposit }: {
+export function useLanes({ config, address, nodes, watch, deposit, noWelcome = {}, onRefused }: {
   config: LanesConfig | undefined; address: string | null; nodes: string[]; watch: boolean;
   deposit?: (node: string, amount: bigint, forWallets?: string[]) => Promise<unknown>;
+  /** Nodes that refused this wallet a write: a welcome they have not granted is not counted there. */
+  noWelcome?: Record<string, unknown>;
+  onRefused?(node: string): void;
 }): Lanes | null {
   // A config written inline is a new object every render: key it by what it names.
   const signer = useRef(config?.signer);
@@ -113,6 +116,8 @@ export function useLanes({ config, address, nodes, watch, deposit }: {
   }, [address]);
 
   useEffect(() => { setFlowState(loadFlow(address)); setState(EMPTY); setError(''); setDone(null); }, [address]);
+  const gas = useMemo(() => Object.fromEntries(Object.entries(state.gas)
+    .map(([n, v]) => [n, v && noWelcome[n] ? { ...v, noWelcome: true } : v])), [state.gas, noWelcome]);
 
   const busy = Boolean(flow) || watch;
   const load = useCallback(async () => {
@@ -137,7 +142,7 @@ export function useLanes({ config, address, nodes, watch, deposit }: {
   }, [api, address, busy, load]);
 
   const ledgers = useMemo(() => config?.ledgers ?? [], [configKey]); // eslint-disable-line react-hooks/exhaustive-deps
-  const plan = useCallback((goal: GasGoal, sent: FlowState = {}) => nextGasStep({ goal, ledgers, flow: sent, ...state }), [ledgers, state]);
+  const plan = useCallback((goal: GasGoal, sent: FlowState = {}) => nextGasStep({ goal, ledgers, flow: sent, ...state, gas }), [ledgers, state, gas]);
   const step = useMemo(() => (flow ? plan(flow.goal, flow.state) : null), [flow, plan]);
 
   // A hop the ledgers show credited stays done in the flow once it leaves their windows.
@@ -176,13 +181,20 @@ export function useLanes({ config, address, nodes, watch, deposit }: {
         setFlow({ ...flow, state: sent });
         window.dispatchEvent(new Event(GAS_CHANGED_EVENT));
       } catch (err) {
+        // A node that refuses the first write it was expected to sponsor: re-plan without its welcome
+        // (fuel it first). A second refusal there stops the flow.
+        const node = 'node' in step ? step.node : null;
+        if (isGasRequired(err) && node && !noWelcome[node]) {
+          onRefused?.(node);
+          return;
+        }
         setError(classify(err) === 'rejected' ? 'Request declined.' : messageOf(err));
       } finally {
         running.current = false;
         setSigning(false);
       }
     })();
-  }, [api, address, flow, step, watch, error, deposit, setFlow]);
+  }, [api, address, flow, step, watch, error, deposit, setFlow, noWelcome]);
 
   if (!config || !address) return null;
   const fixed = (goal: GasGoal) => ({ ...goal, amount: BigInt(goal.amount).toString() });
@@ -191,7 +203,7 @@ export function useLanes({ config, address, nodes, watch, deposit }: {
     setFlow({ goal: fixed(goal), queue: queue.map(fixed), state: first, for: forWallets, at: Date.now() });
   };
   return {
-    config, held: state.held, accepts: state.accepts, moves: state.moves, gas: state.gas, flow, step, signing, error, done, start,
+    config, held: state.held, accepts: state.accepts, moves: state.moves, gas, flow, step, signing, error, done, start,
     startAll: (goals, forWallets) => { if (goals.length) start(goals[0], forWallets, {}, goals.slice(1)); },
     preview: (goal) => (state.accepts ? plan(goal) : null),
     moveAll: (from, to, quantity) => {
