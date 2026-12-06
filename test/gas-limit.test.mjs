@@ -26,3 +26,13 @@ test('gasLimitWallet tags what it signs, and refuses before signing when the acc
   await assert.rejects(gasLimitWallet(inner, { node: 'https://n.test/c', fetch: node(10) }).signDataItem(item), GasRequiredError);
   assert.equal(signed.length, 1);
 });
+
+test('a write is never blocked by its gas reads: a failed /estimate signs it with no Gas-Limit', async () => {
+  const failing = async () => { throw new TypeError('fetch failed'); };
+  assert.equal(await addGasLimit(item, { node: 'https://n.test/d', fetch: failing }), item);
+  const signed = [];
+  const inner = { getActiveAddress: async () => id('w'), signDataItem: async (i) => { signed.push(i); return new ArrayBuffer(1); } };
+  await gasLimitWallet(inner, { node: 'https://n.test/e', fetch: failing }).signDataItem(item);
+  assert.equal(signed.length, 1);
+  assert.equal(signed[0].tags.some((t) => t.name === 'Gas-Limit'), false);
+});

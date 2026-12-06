@@ -240,6 +240,8 @@ export const GAS_LIMIT_MARGIN = 0.25;
 // write) for a few seconds, and nothing past a deposit.
 const ESTIMATE_MS = 60_000;
 const ACCOUNT_MS = 3_000;
+/** The longest a write waits on the gas reads before it is signed without them. */
+export const GAS_LIMIT_READ_MS = 3_000;
 const reads = new Map();
 async function recently(key, ttl, read) {
   const hit = reads.get(key);
@@ -274,17 +276,31 @@ export function gasSpendable(account, prices, { process = null, now = Date.now()
  */
 export async function prepareGasLimit({ node, process, action = null, account = null, margin = GAS_LIMIT_MARGIN, ...options }) {
   const at = cleanNode(node);
-  const estimate = await recently(`e|${at}|${process}|${action ?? ''}`, ESTIMATE_MS,
-    () => readGasEstimate(node, process, action, options));
+  // The gas reads never block a write: one that fails or is slow signs it with
+  // no Gas-Limit, and the node holds its own default.
+  const reading = { ...options, signal: options.signal ?? AbortSignal.timeout(GAS_LIMIT_READ_MS) };
+  let estimate;
+  try {
+    estimate = await recently(`e|${at}|${process}|${action ?? ''}`, ESTIMATE_MS,
+      () => readGasEstimate(node, process, action, reading));
+  } catch {
+    return null;
+  }
   if (!estimate || estimate.mode === 'off') return null;
   const limit = gasLimit(estimate.estimate, estimate.price, margin);
   const tag = { name: 'Gas-Limit', value: String(limit) };
   if (estimate.mode !== 'enforce' || !ADDRESS.test(String(account ?? ''))) return tag;
   const unpayable = Array.isArray(estimate.unpayable) ? estimate.unpayable : [];
-  const [acct, prices] = await Promise.all([
-    recently(`a|${at}|${account}`, ACCOUNT_MS, () => readGasAccount(node, account, options)),
-    recently(`p|${at}`, ESTIMATE_MS, () => readGasPrices(node, options)),
-  ]);
+  let acct;
+  let prices;
+  try {
+    [acct, prices] = await Promise.all([
+      recently(`a|${at}|${account}`, ACCOUNT_MS, () => readGasAccount(node, account, reading)),
+      recently(`p|${at}`, ESTIMATE_MS, () => readGasPrices(node, reading)),
+    ]);
+  } catch {
+    return tag; // the node checks what the account can hold
+  }
   const spendable = gasSpendable(acct, prices, { process });
   if (unpayable.length || (spendable !== null && spendable < limit)) {
     throw new GasRequiredError({
