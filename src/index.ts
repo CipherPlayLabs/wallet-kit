@@ -25,7 +25,7 @@ export {
   type StandardAccount, type StandardNetwork, type StandardRegistry, type StandardWallet,
 } from './adapters/standard';
 export { AO_WALLET_LOGO, CHAIN_LOGO } from './logos';
-export { Gas, type GasConfig, type GasProps } from './gas/Gas';
+export { Gas, GasGate, type GasConfig, type GasNode, type GasProps } from './gas/Gas';
 export { useGasMenu, type GasMenu, type GasSummary } from './gas/context';
 export { classify, messageOf, short } from './errors';
 export { hintDomain, parseHints, serializeHints, HINT_COOKIE } from './hint';

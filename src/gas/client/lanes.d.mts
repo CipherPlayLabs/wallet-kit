@@ -32,6 +32,11 @@ export function nextGasStep(input: {
   accepts?: Accepts | null; gas?: Record<string, GasView | null | undefined>; moves?: PublishedMove[]; flow?: FlowState;
   now?: number; stallMs?: number; moveWrites?: number;
 }): GasStep;
+export function sessionWrites(actions: Record<string, number> | null | undefined): number | null;
+export function fundNodes(args: {
+  nodes: Array<{ node: string; want: number }>; gas?: Record<string, GasView | null | undefined>;
+  held?: Record<string, bigint | null | undefined>; amount: bigint | string | number; first?: string | null;
+}): { goals: GasGoal[]; short: string[]; need: bigint; total: bigint; covered: boolean };
 export function readPublished(node: string, pid: string, key: string, options?: { fetch?: typeof fetch }): Promise<unknown>;
 export function acceptsOf(bridgeinfo: unknown): Accepts | null;
 export function routeMove(args: { from: string; to: string; quantity: bigint | string | number; accepts: Accepts | null; lanes: Array<string | { id: string }> }): Hop[] | null;

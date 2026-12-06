@@ -6,12 +6,19 @@
 import { createContext, useContext } from 'react';
 
 export interface GasSummary {
+  node: string;
+  /** The node's label, or its host. */
   host: string;
   /** off: no desk on the node; shadow: metered, not charged; enforce: writes are paid. */
   mode: 'off' | 'shadow' | 'enforce' | null;
   /** Actions left at the prices in force; null while unread or when the node does not charge. */
   actions: number | null;
+  /** Fewer actions left than one session of the site takes (`want`). */
   low: boolean;
+  /** Writes one session takes there: the site's declared actions, or a default. */
+  want: number;
+  /** Every node the site writes to; the summary itself is the one most in need. */
+  nodes?: GasSummary[];
 }
 
 export interface GasMenu {

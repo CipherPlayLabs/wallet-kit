@@ -8,6 +8,7 @@
  *   await lanes.move({ from, to, quantity })           // ONE Ledger-Move, signed here, sent to `from`'s own node
  *   await lanes.moves(address)                         // every move, with where it stands
  *   await lanes.fund({ address, goal })                // the gas planner, driven to the end
+ *   await lanes.fundAll({ address, goals })            // every short node (fundNodes), one after another
  *
  * Writes are signed by the connected AO wallet (`getWallet`) unless a
  * `signer` is given, and scheduled on the node that runs the process --
@@ -230,6 +231,21 @@ export function createLanes(options: LanesOptions) {
         }
         await sleep(everyMs, signal);
       }
+    },
+
+    /** Every goal in turn (fundNodes' order), each driven to its end; stops at the first that does not end done. */
+    async fundAll({ goals, ...rest }: {
+      address: string; goals: GasGoal[]; signal?: AbortSignal; everyMs?: number; signer?: Signer;
+      onStep?: (step: GasStep, flow: FlowState) => void;
+      deposit?: (node: string, amount: bigint, forWallets?: string[]) => Promise<unknown>;
+    }): Promise<Array<{ step: GasStep; flow: FlowState }>> {
+      const results: Array<{ step: GasStep; flow: FlowState }> = [];
+      for (const goal of goals) {
+        const r = await api.fund({ ...rest, goal });
+        results.push(r);
+        if (r.step.kind !== 'done') break;
+      }
+      return results;
     },
 
     /**

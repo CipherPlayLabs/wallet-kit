@@ -80,6 +80,26 @@ The menu's Gas row shows how many actions the wallet has left. It opens a dialog
 
 A node without the device reads as Free, and the kit polls nothing there.
 
+A site that writes to more than one node lists them all, with what one session does on each:
+
+```tsx
+gas={{
+  nodes: [
+    { node: TABLES_NODE, label: 'Tables', actions: { Bet: 10, Cashout: 1 } },
+    { node: LOBBY_NODE, label: 'Lobby', actions: { Chat: 5 } },
+  ],
+  fund: { bridge: 'https://bridge.example', trade: 'https://trade.example' },
+}}
+```
+
+The Gas row shows the node most in need, and warns once the wallet has fewer actions left there than one session takes. The dialog has a tab per node, and a Fund button that tops up every node that is short, one after another. Where the wallet's token on every ledger doesn't cover it, the dialog links to `fund.bridge` and `fund.trade` instead.
+
+Wrap the part of the site that needs gas in `<GasGate>`. It shows a connect prompt, then a single pay prompt if the wallet has no actions left on a node, and the site once it has. It renders nothing while a remembered wallet reconnects, so a reload doesn't flash it.
+
+```tsx
+<GasGate><Casino /></GasGate>
+```
+
 When the node refuses a write with `402`, have your transport call `announceGasRequired(err)` from `@paralith/wallet-kit/gas`. That opens the dialog on the node that refused. Dispatch `GAS_CHANGED_EVENT` after a deposit made outside the dialog.
 
 `useGasMenu()` gives the same summary to your own components, for example a meter in the page header.
@@ -98,14 +118,14 @@ gas={{
 }}
 ```
 
-The menu gets a row per ledger with the wallet's balance, and Move here on each other ledger that holds some. In the dialog, a top-up the gas ledger can't cover becomes Move and deposit. A planner then works it out and re-plans after every step:
+The dialog lists the wallet's balance on each ledger, with Move here on each other ledger that holds some, and a top-up the gas ledger can't cover becomes Move and deposit. A planner then works it out and re-plans after every step:
 - It moves the token one hop, or two through a ledger both ends accept (the root's `bridgeinfo`).
 - A move is signed on the source ledger's own node. If the wallet can't pay for that write there, the planner first deposits gas on that node from the same ledger. That deposit is free.
 - Then the deposit itself, then the desk's credit.
 - A deposit that stalls is planned around where another way exists.
 - Nothing moves while another of the wallet's moves is on its way.
 
-Each step shows where it stands. The flow is saved per wallet and read back from what the ledgers publish, so a reload picks it up. It only asks the wallet to sign while the dialog is open. The kit signs with the connected AO wallet and sends each write to the node that runs its process, so `deposit` is optional too.
+Each step shows where it stands, and what its signature costs: a desk deposit the node lists as free, or one action on the node it goes to. The flow is saved per wallet and read back from what the ledgers publish, so a reload picks it up. It only asks the wallet to sign while the dialog is open. The kit signs with the connected AO wallet and sends each write to the node that runs its process, so `deposit` is optional too.
 
 ### `@paralith/wallet-kit/lanes`
 
@@ -120,6 +140,7 @@ lanes.route(from, to, quantity, await lanes.accepts()); // the hops
 await lanes.move({ from, to, quantity });            // one Ledger-Move, sent to `from`'s node
 await lanes.moves(address);                          // every move: root, credit, done or rejected
 await lanes.fund({ address, goal: { ledger: L3, amount, deposit: { node: NODE_3 } } }); // the planner, to the end
+await lanes.fundAll({ address, goals: fundNodes({ nodes, gas, held, amount }).goals }); // every short node
 ```
 
 `nextGasStep` is the planner as a pure function. `sendSigned`, `readReply` and `sendAndReply` are the transport: sign, schedule on a node, and read the slot's reply.

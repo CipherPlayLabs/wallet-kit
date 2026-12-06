@@ -384,7 +384,7 @@ const left = (grant) => {
  * `{ price, own, grants, welcome, total }`. `own` counts each token in
  * `pay-order` separately (a charge comes whole from one token), `grants` the
  * unexpired grants' remaining limits in PUSD units, `welcome` the welcome
- * writes left. Infinity when writes are free (`mode: off`, or price 0); null
+ * writes left (the node's whole welcome for a wallet it has not granted yet). Infinity when writes are free (`mode: off`, or price 0); null
  * with no account or no prices (gas is not live there).
  */
 export function gasActions(account, prices, { process = null, now = Date.now() } = {}) {
@@ -408,7 +408,9 @@ export function gasActions(account, prices, { process = null, now = Date.now() }
     grantUnits += Math.max(0, left(grant));
   }
   const grants = Math.floor(grantUnits / price);
-  const welcome = Math.max(0, gasInt(account.welcome?.left) ?? 0);
+  // A wallet the node has never granted its welcome writes gets them at its first write.
+  const granted = gasInt(account.welcome?.granted) ?? 0;
+  const welcome = granted > 0 ? Math.max(0, gasInt(account.welcome?.left) ?? 0) : Math.max(0, gasInt(prices.welcome?.writes) ?? 0);
   // What the account's chains in flight hold is not spendable (GAS_CHAIN_BILLING.md),
   // once chains are what the node charges; a shadow hold touches no balance.
   const held = account.chain?.mode === 'enforce'
