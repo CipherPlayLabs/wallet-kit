@@ -113,20 +113,16 @@ export type GasEstimate = {
 export function readGasEstimate(node: string, process: string, action?: string | null, options?: ReadOptions): Promise<GasEstimate | null>;
 export const GAS_LIMIT_MARGIN: number;
 export function gasLimit(estimate: number, price?: number, margin?: number): number;
-export function gasSpendable(
-  account: GasAccount | null | undefined, prices: GasPrices | null | undefined,
-  options?: { process?: string | null; now?: number },
-): number | null;
 export const GAS_LIMIT_READ_MS: number;
 export function prepareGasLimit(args: {
-  node: string; process: string; action?: string | null; account?: string | null; margin?: number;
+  node: string; process: string; action?: string | null; margin?: number;
 } & ReadOptions): Promise<Tag | null>;
 
 export type SignableItem = { target?: string; tags?: Tag[]; data?: unknown; [key: string]: unknown };
 export function addGasLimit<T extends SignableItem>(item: T, args: {
-  node: string; account?: string | null; margin?: number;
+  node: string; margin?: number;
 } & ReadOptions): Promise<T>;
-export function gasLimitWallet<W extends { signDataItem(item: any, ...rest: any[]): Promise<any>; getActiveAddress?(): Promise<string> }>(
+export function gasLimitWallet<W extends { signDataItem(item: any, ...rest: any[]): Promise<any> }>(
   wallet: W, args: { node: string; margin?: number } & ReadOptions,
 ): W;
 

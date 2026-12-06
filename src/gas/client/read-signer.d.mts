@@ -2,6 +2,7 @@ import type { GasSend } from './gas.mjs';
 export const READ_GRANT_UNITS: number;
 export const READ_GRANT_LOW: number;
 export const READ_KEY_TTL_MS: number;
+export const READ_GRANT_RETRY_MS: number;
 export interface FreeRead { process?: string; path: string }
 export function matchesFreeRead(list: FreeRead[] | null | undefined, path: string, method?: string): boolean;
 export function readNeedsSignature(prices: unknown, path: string): boolean;

@@ -260,89 +260,67 @@ export function gasLimit(estimate, price = 0, margin = GAS_LIMIT_MARGIN) {
   return est + Math.max(gasInt(price) ?? 0, Math.ceil(est * margin));
 }
 
-/** PUSD units `account` can still hold: balance, grants and welcome writes, less what its chains hold. */
-export function gasSpendable(account, prices, { process = null, now = Date.now() } = {}) {
-  const actions = gasActions(account, prices, { process, now });
-  if (!actions) return null;
-  if (actions.total === Infinity) return Infinity;
-  return Math.max(0, actions.total * actions.price);
-}
-
 /**
- * Before a write is signed: the `Gas-Limit` tag it should carry, holding the
- * signature (throwing `GasRequiredError`, which opens the wallet's top-up)
- * when the account cannot hold it. `null` when the node bills no chains or
- * charges nothing: sign as before.
+ * Before a write is signed: the `Gas-Limit` tag it should carry -- what the
+ * node learned its process and `Action` cost, plus the margin -- or null, to
+ * sign as before and let the node hold its own default. Null too when the
+ * node has learned nothing past one write for it (a process it has not seen
+ * run, or one that costs a single write), so another node's guess never
+ * lowers what the right node would hold.
+ *
+ * It never refuses a write: whether the account can hold the limit is the
+ * node's decision, answered with a 402 before anything is assigned (a wallet
+ * with no gas still pays in, and a new one still gets its welcome writes).
+ * And the reads never block one: a failed or slow read (`GAS_LIMIT_READ_MS`)
+ * is null.
  */
-export async function prepareGasLimit({ node, process, action = null, account = null, margin = GAS_LIMIT_MARGIN, ...options }) {
-  const at = cleanNode(node);
-  // The gas reads never block a write: one that fails or is slow signs it with
-  // no Gas-Limit, and the node holds its own default.
-  const reading = { ...options, signal: options.signal ?? AbortSignal.timeout(GAS_LIMIT_READ_MS) };
+export async function prepareGasLimit({ node, process, action = null, margin = GAS_LIMIT_MARGIN, ...options }) {
+  const timeout = AbortSignal.timeout(GAS_LIMIT_READ_MS);
+  const signal = options.signal && AbortSignal.any ? AbortSignal.any([options.signal, timeout]) : timeout;
   let estimate;
   try {
-    estimate = await recently(`e|${at}|${process}|${action ?? ''}`, ESTIMATE_MS,
-      () => readGasEstimate(node, process, action, reading));
+    estimate = await recently(`e|${cleanNode(node)}|${process}|${action ?? ''}`, ESTIMATE_MS,
+      () => readGasEstimate(node, process, action, { ...options, signal }));
   } catch {
     return null;
   }
   if (!estimate || estimate.mode === 'off') return null;
-  const limit = gasLimit(estimate.estimate, estimate.price, margin);
-  const tag = { name: 'Gas-Limit', value: String(limit) };
-  if (estimate.mode !== 'enforce' || !ADDRESS.test(String(account ?? ''))) return tag;
-  const unpayable = Array.isArray(estimate.unpayable) ? estimate.unpayable : [];
-  let acct;
-  let prices;
-  try {
-    [acct, prices] = await Promise.all([
-      recently(`a|${at}|${account}`, ACCOUNT_MS, () => readGasAccount(node, account, reading)),
-      recently(`p|${at}`, ESTIMATE_MS, () => readGasPrices(node, reading)),
-    ]);
-  } catch {
-    return tag; // the node checks what the account can hold
-  }
-  const spendable = gasSpendable(acct, prices, { process });
-  if (unpayable.length || (spendable !== null && spendable < limit)) {
-    throw new GasRequiredError({
-      price: limit, balance: spendable, limit, estimate: gasInt(estimate.estimate),
-      held: gasInt(acct?.chain?.held), unpayable, node: cleanNode(node), account, process,
-      detail: unpayable.length ? 'it reaches a node that does not take this gas' : '',
-    });
-  }
-  return tag;
+  const est = gasInt(estimate.estimate);
+  const price = gasInt(estimate.price) ?? 0;
+  if (est === null || est <= price) return null;
+  return { name: 'Gas-Limit', value: String(gasLimit(est, price, margin)) };
 }
 
 /**
  * `item` (a data item to sign: `target`, `tags`) with the `Gas-Limit` its
- * write should hold, from the node's `/estimate` for its target and `Action`.
- * An item that names no target, or already carries a `Gas-Limit`, is
- * returned as it is, as is any item on a node that bills no chains. In
- * `enforce`, an `account` that cannot hold it throws `GasRequiredError`
- * before anything is signed.
+ * write should hold (`prepareGasLimit` for its target and `Action`). An item
+ * with no target, one that already carries a `Gas-Limit`, or one the node has
+ * no estimate for is returned as it is. It never refuses and never waits long.
  */
-export async function addGasLimit(item, { node, account = null, margin = GAS_LIMIT_MARGIN, ...options }) {
+export async function addGasLimit(item, { node, margin = GAS_LIMIT_MARGIN, ...options }) {
   const tags = Array.isArray(item?.tags) ? item.tags : [];
   if (!ADDRESS.test(String(item?.target ?? '')) || tags.some((t) => String(t.name).toLowerCase() === 'gas-limit')) {
     return item;
   }
   const action = tags.find((t) => t.name === 'Action')?.value ?? null;
-  const tag = await prepareGasLimit({ node, process: item.target, action, account, margin, ...options });
+  const tag = await prepareGasLimit({ node, process: item.target, action, margin, ...options });
   return tag ? { ...item, tags: [...tags, tag] } : item;
 }
 
 /**
- * `wallet` (ArConnect-compatible) whose `signDataItem` adds the write's
- * `Gas-Limit` (`addGasLimit`) for `node`, paid by the wallet's own address.
+ * `wallet` (ArConnect-compatible) with a `signDataItem` that adds each
+ * write's `Gas-Limit` from `node` (`addGasLimit`). Everything else is the
+ * wallet's own, called on the wallet itself.
  */
 export function gasLimitWallet(wallet, { node, ...options }) {
-  return {
-    ...wallet,
-    async signDataItem(item, ...rest) {
-      let account = null;
-      try { account = (await wallet.getActiveAddress?.()) ?? null; } catch { /* unknown: no hold check */ }
-      return wallet.signDataItem(await addGasLimit(item, { node, account, ...options }), ...rest);
+  const signDataItem = async (item, ...rest) => wallet.signDataItem(await addGasLimit(item, { node, ...options }), ...rest);
+  return new Proxy(wallet, {
+    get(target, key) {
+      if (key === 'signDataItem') return signDataItem;
+      const value = Reflect.get(target, key, target);
+      return typeof value === 'function' ? value.bind(target) : value;
     },
-  };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -431,8 +409,10 @@ export function gasActions(account, prices, { process = null, now = Date.now() }
   }
   const grants = Math.floor(grantUnits / price);
   const welcome = Math.max(0, gasInt(account.welcome?.left) ?? 0);
-  // What the account's chains in flight hold is not spendable (GAS_CHAIN_BILLING.md).
-  const held = Math.ceil(Math.max(0, gasInt(account.chain?.held) ?? 0) / price);
+  // What the account's chains in flight hold is not spendable (GAS_CHAIN_BILLING.md),
+  // once chains are what the node charges; a shadow hold touches no balance.
+  const held = account.chain?.mode === 'enforce'
+    ? Math.ceil(Math.max(0, gasInt(account.chain?.held) ?? 0) / price) : 0;
   return { price, own, grants, welcome, held, total: Math.max(0, own + grants + welcome - held) };
 }
 

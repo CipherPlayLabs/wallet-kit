@@ -8,7 +8,7 @@
  */
 export * from './gas/client/gas.mjs';
 export {
-  READ_GRANT_LOW, READ_GRANT_UNITS, READ_KEY_TTL_MS, createReadSigner, matchesFreeRead, newReadKey, readNeedsSignature, signReadHeaders,
+  READ_GRANT_LOW, READ_GRANT_RETRY_MS, READ_GRANT_UNITS, READ_KEY_TTL_MS, createReadSigner, matchesFreeRead, newReadKey, readNeedsSignature, signReadHeaders,
 } from './gas/client/read-signer.mjs';
 export type { FreeRead, ReadSigner } from './gas/client/read-signer.mjs';
 export {

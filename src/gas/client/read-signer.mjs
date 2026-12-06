@@ -22,6 +22,8 @@ export const READ_GRANT_UNITS = 2000;
 export const READ_GRANT_LOW = 200;
 /** A session key, and its grant, last a day. */
 export const READ_KEY_TTL_MS = 24 * 60 * 60 * 1000;
+/** After a grant is asked for, however it went, how long before it is asked for again. */
+export const READ_GRANT_RETRY_MS = 10 * 60 * 1000;
 
 const segments = (path) => String(path).split('?')[0].split('/').filter(Boolean);
 
@@ -108,7 +110,17 @@ export function createReadSigner({
   let pricesAt = -Infinity;
   let key = null;
   let grantOkUntil = -Infinity;
+  let grantPausedUntil = -Infinity;
   let granting = null;
+
+  function storedKey() {
+    try {
+      const stored = JSON.parse(storage?.getItem(storeKey) ?? 'null');
+      return stored?.jwk?.n ? stored : null;
+    } catch {
+      return null;
+    }
+  }
 
   async function table() {
     if (now() - pricesAt > 60_000) {
@@ -120,10 +132,8 @@ export function createReadSigner({
 
   async function sessionKey() {
     if (key && key.expires - now() > 60 * 60 * 1000) return key;
-    try {
-      const stored = JSON.parse(storage?.getItem(storeKey) ?? 'null');
-      if (stored?.jwk?.n && stored.expires - now() > 60 * 60 * 1000) key = stored;
-    } catch { /* a new key */ }
+    const stored = storedKey();
+    if (stored && stored.expires - now() > 60 * 60 * 1000) key = stored;
     if (!key || key.expires - now() <= 60 * 60 * 1000) {
       key = { jwk: await newReadKey(subtle), expires: now() + ttlMs };
       key.address = await addressOf(key.jwk.n, subtle);
@@ -146,13 +156,25 @@ export function createReadSigner({
     if (now() < grantOkUntil) return;
     granting ??= (async () => {
       const g = await grantOf(k);
-      if (g && g.limit - g.spent >= lowUnits) { grantOkUntil = now() + recheckMs; return; }
+      if (g && g.limit - g.spent >= lowUnits) {
+        grantOkUntil = now() + recheckMs;
+        grantPausedUntil = -Infinity;
+        return;
+      }
+      // One popup, then none for a while whatever came of it: a grant on its
+      // way is never sent twice, and a declined one is not asked again at once.
+      if (now() < grantPausedUntil) throw new Error('The read grant is on its way or was declined');
+      grantPausedUntil = now() + READ_GRANT_RETRY_MS;
       // One wallet popup: a grant (or a raised one -- a grant's spend runs on) to the key.
       await grantGas({ node: base, desk: (await table())?.desk ?? null, grantee: k.address,
         limit: (g?.spent ?? 0) + grantUnits, expires: k.expires, send });
       for (const started = now(); now() - started < grantWaitMs;) {
         const seen = await grantOf(k);
-        if (seen && seen.limit - seen.spent >= lowUnits) { grantOkUntil = now() + recheckMs; return; }
+        if (seen && seen.limit - seen.spent >= lowUnits) {
+          grantOkUntil = now() + recheckMs;
+          grantPausedUntil = -Infinity;
+          return;
+        }
         await new Promise((r) => setTimeout(r, 2000));
       }
       throw new Error('The read grant was sent but the node has not seen it yet');
@@ -172,6 +194,8 @@ export function createReadSigner({
     address: () => key?.address ?? null,
     /** Withdraw the key's grant (a wallet popup) and forget the key. */
     async revoke() {
+      key ??= storedKey();
+      if (key) key.address ??= await addressOf(key.jwk.n, subtle);
       if (key) await revokeGas({ node: base, desk: (await table())?.desk ?? null, grantee: key.address, send });
       storage?.removeItem(storeKey);
       key = null;

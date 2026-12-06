@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { GasRequiredError, addGasLimit, gasLimitWallet } from '../src/gas/client/gas.mjs';
+import { addGasLimit, gasLimitWallet } from '../src/gas/client/gas.mjs';
 
 const id = (c) => c.repeat(43);
 const PUSD = id('p');
@@ -18,20 +18,18 @@ test('a write is signed with the Gas-Limit its chain holds, from /estimate', asy
   assert.deepEqual(out.tags.at(-1), { name: 'Gas-Limit', value: '250' });
 });
 
-test('gasLimitWallet tags what it signs, and refuses before signing when the account cannot hold it', async () => {
+test('gasLimitWallet tags what it signs and never refuses: a broke account is for the node to answer', async () => {
   const signed = [];
-  const inner = { getActiveAddress: async () => id('w'), signDataItem: async (i) => { signed.push(i); return new ArrayBuffer(1); } };
-  await gasLimitWallet(inner, { node: 'https://n.test/b', fetch: node(1_000_000) }).signDataItem(item);
+  const inner = { signDataItem: async (i) => { signed.push(i); return new ArrayBuffer(1); } };
+  await gasLimitWallet(inner, { node: 'https://n.test/b', fetch: node(10) }).signDataItem(item);
   assert.equal(signed[0].tags.find((t) => t.name === 'Gas-Limit').value, '250');
-  await assert.rejects(gasLimitWallet(inner, { node: 'https://n.test/c', fetch: node(10) }).signDataItem(item), GasRequiredError);
-  assert.equal(signed.length, 1);
 });
 
 test('a write is never blocked by its gas reads: a failed /estimate signs it with no Gas-Limit', async () => {
   const failing = async () => { throw new TypeError('fetch failed'); };
   assert.equal(await addGasLimit(item, { node: 'https://n.test/d', fetch: failing }), item);
   const signed = [];
-  const inner = { getActiveAddress: async () => id('w'), signDataItem: async (i) => { signed.push(i); return new ArrayBuffer(1); } };
+  const inner = { signDataItem: async (i) => { signed.push(i); return new ArrayBuffer(1); } };
   await gasLimitWallet(inner, { node: 'https://n.test/e', fetch: failing }).signDataItem(item);
   assert.equal(signed.length, 1);
   assert.equal(signed[0].tags.some((t) => t.name === 'Gas-Limit'), false);
