@@ -24,8 +24,8 @@ import { classify, messageOf, short } from '../errors';
 import { useWalletExtension } from '../extensions';
 import { AppLogo, Glyph, themeStyle, useOptionalWallet } from '../ui';
 import { GasMenuContext, type GasMenu, type GasSummary } from './context';
-import { LanesCard, flowLabel, incoming, useLanes, type Lanes, type LanesConfig } from './lanes';
-import { planMove } from './client/lanes.mjs';
+import { LanesCard, flowLabel, useLanes, type Lanes, type LanesConfig } from './lanes';
+import { createLanes } from '../lanes';
 
 export { useGasMenu, type GasMenu, type GasSummary } from './context';
 export type { Ledger, LanesConfig } from './lanes';
@@ -35,8 +35,12 @@ export interface GasConfig {
   node: string;
   /** The gas desk process on a node, or null where that node has none. Default: whatever the node itself reports. */
   desk?(node: string): string | null;
-  /** Sign and send a deposit of `amount` pay-token units to the desk on `node`, split across `forWallets` when given. */
-  deposit(node: string, amount: bigint, forWallets?: string[]): Promise<unknown>;
+  /**
+   * Sign and send a deposit of `amount` pay-token units to the desk on `node`,
+   * split across `forWallets` when given. Default: the kit signs it with the
+   * connected AO wallet and sends it to `node` itself.
+   */
+  deposit?(node: string, amount: bigint, forWallets?: string[]): Promise<unknown>;
   /** The process this wallet's writes go to, for its price multiplier. */
   processFor?(address: string): string | null;
   /** Where to get the pay token. */
@@ -136,7 +140,12 @@ function useGasRead(desk: GasConfig['desk'], node: string, address: string | nul
   return { read, error, reload: load };
 }
 
-export function Gas({ node: siteNode, desk, deposit, processFor, fundUrl, chain = 'ao', lanes: lanesConfig, children }: GasProps) {
+/** The kit's own deposit: signed by the connected AO wallet, sent to the node it pays. */
+const kitDeposit = (node: string, amount: bigint, forWallets?: string[]) =>
+  createLanes({ ledgers: [] }).deposit({ node, amount, forWallets });
+
+export function Gas({ node: siteNode, desk, deposit: siteDeposit, processFor, fundUrl, chain = 'ao', lanes: lanesConfig, children }: GasProps) {
+  const deposit = siteDeposit ?? kitDeposit;
   const kit = useOptionalWallet();
   const address = kit?.account(chain)?.address ?? null;
   const node = clean(siteNode);
@@ -147,7 +156,8 @@ export function Gas({ node: siteNode, desk, deposit, processFor, fundUrl, chain 
   const site = useGasRead(desk, node, address, SUMMARY_MS, Boolean(address));
   const payId = site.read?.prices?.['pay-order']?.[0] ?? null;
   const token = site.read?.prices ? payToken(site.read.prices) : null;
-  const lanes = useLanes({ config: lanesConfig, address, node, to: payId, watch: open, deposit });
+  const nodes = useMemo(() => [node], [node]);
+  const lanes = useLanes({ config: lanesConfig, address, nodes, watch: open, deposit: siteDeposit });
   const summary: GasSummary | null = address ? (() => {
     const actions = actionsOf(site.read, siteProcess);
     return { host: hostOf(node), mode: modeOf(site.read), actions, low: actions !== null && actions <= LOW };
@@ -239,7 +249,7 @@ function GasDialog({ open, onClose, theme, logo, appName, desk, node, address, r
   lanes: Lanes | null;
   desk: GasConfig['desk']; node: string; address: string | null; required: boolean; process: string | null;
   need: number | null; unpayable: string[];
-  deposit: GasProps['deposit']; fundUrl?: string; onConnect(): void;
+  deposit: NonNullable<GasProps['deposit']>; fundUrl?: string; onConnect(): void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -386,7 +396,7 @@ function BalanceCard({ read, process, required }: { read: Read; process: string 
 
 function TopUp({ node, address, prices, account, process, wallet, deposit, fundUrl, lanes }: {
   node: string; address: string; prices: GasPrices; account: GasAccount; process: string | null;
-  wallet: bigint | null; deposit: GasProps['deposit']; fundUrl?: string; lanes: Lanes | null;
+  wallet: bigint | null; deposit: NonNullable<GasProps['deposit']>; fundUrl?: string; lanes: Lanes | null;
 }) {
   const token = payToken(prices);
   const decimals = token?.decimals ?? 6;
@@ -412,28 +422,30 @@ function TopUp({ node, address, prices, account, process, wallet, deposit, fundU
     : 0n;
   const matched = matchUnits > 0n ? writesFor(toPusdUnits(matchUnits, token), prices, process) : null;
   const shortfall = units !== null && wallet !== null && units > wallet;
-  // Short here: bring the rest over from another ledger first, unless it is already on its way.
-  const coming = incoming(lanes, payId ?? null).reduce((sum, m) => sum + m.quantity, 0n);
-  const need = shortfall ? units! - wallet! : 0n;
-  const plan = lanes && payId && need > coming ? planMove({
-    held: Object.fromEntries(Object.entries(lanes.held).map(([k, v]) => [k, v ?? 0n])), to: payId, need, accepts: lanes.accepts,
-  }) : null;
-  const waiting = shortfall && coming > 0n && need <= coming;
+  // Short here: the planner says what it takes to bring the rest over, from what is read now.
+  const preview = lanes && payId && units !== null && units > 0n && shortfall
+    ? lanes.preview({ ledger: payId, amount: units, deposit: { node } }) : null;
+  const step1 = preview && (preview.kind === 'move' || preview.kind === 'fuel') ? preview : null;
+  const source = step1?.kind === 'move' ? step1.from : step1?.kind === 'fuel' ? step1.ledger : null;
+  const plan = step1 !== null;
+  const waiting = preview?.kind === 'wait' && (preview.stage === 'root' || preview.stage === 'credit');
   const busyFlow = Boolean(lanes?.flow);
-  const flowHops = lanes?.flow?.hops ?? [];
-  const arriving = busyFlow && flowHops.length ? BigInt(flowHops[flowHops.length - 1].quantity) : 0n;
+  const flowGoal = lanes?.flow?.goal;
+  const arriving = busyFlow && flowGoal ? BigInt(flowGoal.amount) : 0n;
   const bad = units === null || units <= 0n || !token
     || (several && (!parsed.wallets.length || parsed.bad.length > 0 || parsed.tooMany));
   const invalid = bad || (shortfall && !plan) || busyFlow;
+  const routeText = (() => {
+    if (!source || !lanes || units === null) return '';
+    const via = step1?.kind === 'move' && step1.via ? ` via ${lanes.ledger(step1.to)?.name ?? 'another ledger'}` : '';
+    return `${formatUnits(units - (wallet ?? 0n), decimals, 2)} ${symbol} from ${lanes.ledger(source)?.name ?? 'another ledger'}${via}`;
+  })();
 
   const submit = async () => {
     if (invalid || units === null) return;
     if (lanes && payId) {
-      // One flow: the moves (none when the gas ledger has enough), the deposit, the desk's credit.
-      lanes.start({
-        to: payId, deposit: units.toString(), for: several ? parsed.wallets : undefined,
-        hops: plan ? plan.hops.map((h) => ({ from: h.from, to: h.to, quantity: h.quantity.toString() })) : [],
-      });
+      // One flow, re-planned as it goes: moves and fuel where needed, the deposit, the desk's credit.
+      lanes.start({ ledger: payId, amount: units, deposit: { node } }, several ? parsed.wallets : undefined);
       return;
     }
     setBusy(true);
@@ -465,10 +477,9 @@ function TopUp({ node, address, prices, account, process, wallet, deposit, fundU
       </div>
       <div className="pwk-gas-quote">
         <span data-tone={shortfall && !plan && !waiting && !arriving ? 'bad' : undefined}>
-          {arriving ? `${formatUnits(arriving, decimals, 2)} ${symbol} on its way`
-            : waiting ? `${formatUnits(coming, decimals, 2)} ${symbol} on its way`
-            : plan ? `${formatUnits(need, decimals, 2)} ${symbol} from ${lanes!.ledger(plan.from)?.name ?? 'another ledger'}${
-              plan.hops.length > 1 ? ` via ${lanes!.ledger(plan.hops[0].to)?.name ?? 'another ledger'}` : ''}`
+          {arriving ? `${formatUnits(arriving, decimals, 2)} ${symbol} in progress`
+            : waiting ? `${symbol} on its way`
+            : plan ? routeText
             : shortfall ? `Wallet has ${formatUnits(wallet ?? 0n, decimals, 2)} ${symbol}`
             : bought === null ? '—'
               : `+${count(bought)} actions${wallets.length > 1 ? ' each' : ''}${matched ? ` · +${count(matched)} matched` : ''}`}

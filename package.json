@@ -37,6 +37,10 @@
       "types": "./dist/gas.d.ts",
       "import": "./dist/gas.js"
     },
+    "./lanes": {
+      "types": "./dist/lanes.d.ts",
+      "import": "./dist/lanes.js"
+    },
     "./ao": {
       "types": "./dist/ao-wallet.d.ts",
       "import": "./dist/ao-wallet.js"

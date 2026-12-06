@@ -14,6 +14,8 @@
  * `node --test`. Amounts are BigInt base units.
  */
 
+import { gasActions, gasMinShare, inToken, writePrice } from './gas.mjs';
+
 const ADDRESS = /^[A-Za-z0-9_-]{43}$/;
 const HTML = /^\s*(?:<!doctype\s+html|<html|<head|<body)/i;
 const cleanNode = (node) => String(node ?? '').trim().replace(/\/+$/, '');
@@ -135,49 +137,144 @@ export function paidIn(account, token) {
   return n(row?.deposited) + n(row?.credited);
 }
 
-/** How long a sent move may stay unpublished on its source before it is looked for by balance. */
+/** How long a sent move may stay unpublished on its source before it counts as lost. */
 export const UNPUBLISHED_MS = 2 * 60_000;
+/** A credit (a deposit at a desk) waited on longer than this is stalled: plan around it where another way exists. */
+export const STALL_MS = 5 * 60_000;
+/** Writes' worth a source node is fuelled with when it cannot pay for its move (never under the desk's min-share). */
+export const FUEL_WRITES = 20;
+
+/** The price table names this write free (a deposit to the node's own desk is). */
+export function freeWrite(prices, { process, action, recipient = null }) {
+  return list(prices?.free).some((f) => f && f.process === process && f.action === action
+    && (f.recipient === undefined || f.recipient === null || f.recipient === recipient));
+}
 
 /**
- * The next thing a flow does. A flow is what one click asked for, kept until
- * it is done:
+ * Whether the wallet can pay for `writes` writes of `action` to `process` on a
+ * node, from its gas there (`{ prices, account }`; null where the node charges
+ * nothing). Welcome writes and grants count. undefined while unread.
+ */
+export function canWrite(view, { process, action, recipient = null, writes = 1 }) {
+  if (view === undefined) return undefined;
+  if (!view || !view.prices || !view.account || view.account.mode !== 'enforce') return true;
+  if (freeWrite(view.prices, { process, action, recipient })) return true;
+  const actions = gasActions(view.account, view.prices, { process });
+  return !actions || actions.total >= writes;
+}
+
+/** A source node's fuel: FUEL_WRITES writes, never less than the desk's min-share, in `token`'s units. */
+export function fuelAmount(prices, token) {
+  const price = writePrice(prices, {}) ?? 0;
+  const writes = BigInt(inToken(prices, token, price * FUEL_WRITES) ?? 0);
+  const floor = BigInt(gasMinShare(prices, token) ?? '1');
+  return writes > floor ? writes : floor;
+}
+
+const big = (v) => (v === null || v === undefined ? null : BigInt(v));
+
+/**
+ * The gas planner: the one next step that gets `goal.amount` of the token
+ * onto ledger `goal.ledger`, then (with `goal.deposit`) pays it to that
+ * node's gas desk and waits for the desk to credit it. Called again after
+ * every step and every read, so it re-plans from what is published: a step
+ * that stalls is planned around, and a reload starts where things stand.
  *
- *   { to, hops: [{ from, to, quantity, id?, at? }], deposit: string | null, paid?: string }
+ *   goal    { ledger, amount, deposit: { node } | null, prefer?: ledger id }
+ *   ledgers [{ id, node }]: every ledger of the token, on the node that runs it
+ *   held    atoms per ledger id (undefined unread, null unreadable)
+ *   accepts the root's graph (acceptsOf)
+ *   gas     per node: { prices, account }, null where it charges nothing, undefined unread
+ *   moves   this wallet's moves as published (movesOf)
+ *   flow    what this flow already sent: { sent: [{ from, to, quantity, id, at }],
+ *           fuel: { [node]: { paid, at } }, deposit: { paid, at } | null }
  *
- * `hops` are the `Ledger-Move`s (`id` and `at` once the source returned its MoveId),
- * `deposit` the gas deposit to make on `to` after them, `paid` what the gas
- * account had been paid before the deposit was sent (set once it was). Given
- * the moves as published (`movesOf`), the gas account and the token, returns
- *
- *   { kind: 'move', hop }               sign hop number `hop`
- *   { kind: 'wait', hop, stage }        hop `hop` is 'root' or 'credit'
- *   { kind: 'deposit' }                 sign the deposit
- *   { kind: 'wait', stage: 'gas' }      the deposit was sent; the desk has not credited it
- *   { kind: 'failed', hop, reason }     the root refused a hop (refunded on its source)
+ * Returns one of
+ *   { kind: 'move', from, to, quantity, node, via }   sign a Ledger-Move on `from`'s node
+ *   { kind: 'fuel', node, ledger, amount }            deposit gas on a source node first, from that ledger
+ *   { kind: 'deposit', node, ledger, amount }         the deposit the goal asked for
+ *   { kind: 'wait', stage: 'root' | 'credit', move }  a move of this wallet is on its way
+ *   { kind: 'wait', stage: 'gas', node, stalled }     a deposit was paid; the desk has not credited it
+ *   { kind: 'wait', stage: 'read' }                   something needed is not read yet
+ *   { kind: 'failed', move }                          the root refused a move this flow sent (refunded)
+ *   { kind: 'short', reason: 'nothing' | 'insufficient' | 'unpayable', node? }
  *   { kind: 'done' }
  *
- * A hop is never signed while the one before it is on its way, so nothing is
- * moved out of a ledger before it arrived there.
+ * Every write it plans is payable when planned: a move only from a node where
+ * the wallet can pay for it (else that node is fuelled from the same ledger
+ * first, by its desk's free deposit), and a source must hold the move AND the
+ * fuel. Nothing moves while another move of this wallet is on its way, so
+ * nothing leaves a ledger before it has arrived there.
  */
-export function flowStep(flow, { moves = [], held = null, account = null, token = null, now = Date.now() } = {}) {
-  const hops = list(flow?.hops);
-  for (let i = 0; i < hops.length; i += 1) {
-    const hop = hops[i];
-    if (!hop.id) return { kind: 'move', hop: i };
-    const seen = list(moves).find((m) => m.from === hop.from && m.id === hop.id);
-    if (seen?.stage === 'rejected') return { kind: 'failed', hop: i, reason: 'rejected' };
-    if (seen?.stage === 'root' || seen?.stage === 'credit') return { kind: 'wait', hop: i, stage: seen.stage };
-    if (!seen) {
-      // Just sent: the source has not published it yet.
-      if (now - Number(hop.at ?? 0) < UNPUBLISHED_MS) return { kind: 'wait', hop: i, stage: 'root' };
-      // Out of every window: credited if the destination shows it, else still coming.
-      if (held && BigInt(held[hop.to] ?? 0n) < BigInt(hop.quantity)) return { kind: 'wait', hop: i, stage: 'credit' };
-    }
+export function nextGasStep({
+  goal, ledgers, held = {}, accepts = null, gas = {}, moves = [], flow = {},
+  now = Date.now(), stallMs = STALL_MS, moveWrites = 1,
+}) {
+  const T = goal.ledger;
+  const amount = BigInt(goal.amount);
+  const target = goal.deposit?.node ?? null;
+  const nodeOf = (id) => ledgers.find((l) => l.id === id)?.node;
+  const sent = list(flow.sent);
+
+  // The deposit is paid: done once the desk credits it, and nothing else to plan.
+  if (target && flow.deposit) {
+    const view = gas[target];
+    const token = view?.prices?.['pay-order']?.[0] ?? T;
+    if (view?.account && paidIn(view.account, token) > BigInt(flow.deposit.paid)) return { kind: 'done' };
+    return { kind: 'wait', stage: 'gas', node: target, stalled: now - Number(flow.deposit.at) > stallMs };
   }
-  if (!flow?.deposit) return { kind: 'done' };
-  if (flow.paid === undefined || flow.paid === null) return { kind: 'deposit' };
-  if (account && token && paidIn(account, token) > BigInt(flow.paid)) return { kind: 'done' };
-  return { kind: 'wait', stage: 'gas' };
+
+  const refused = sent.find((s) => list(moves).some((m) => m.from === s.from && m.id === s.id && m.stage === 'rejected'));
+  if (refused) return { kind: 'failed', move: refused };
+  const moving = inFlight(moves).filter((m) => nodeOf(m.to))[0]
+    ?? sent.find((s) => !list(moves).some((m) => m.from === s.from && m.id === s.id) && now - Number(s.at) < UNPUBLISHED_MS);
+  if (moving) return { kind: 'wait', stage: moving.stage ?? 'root', move: moving };
+
+  if (!accepts || ledgers.some((l) => held[l.id] === undefined) || held[T] === null) return { kind: 'wait', stage: 'read' };
+  const have = big(held[T]);
+
+  if (have >= amount) {
+    if (!target) return { kind: 'done' };
+    const view = gas[target];
+    const ok = canWrite(view, { process: T, action: 'Transfer', recipient: view?.prices?.desk ?? null });
+    if (ok === undefined) return { kind: 'wait', stage: 'read' };
+    return ok ? { kind: 'deposit', node: target, ledger: T, amount } : { kind: 'short', reason: 'unpayable', node: target };
+  }
+
+  const need = amount - have;
+  const direct = (id) => (accepts[T] ?? []).includes(id);
+  const sources = ledgers.map((l) => l.id)
+    .filter((id) => id !== T && held[id] !== null && big(held[id]) >= need)
+    .sort((a, b) => (a === goal.prefer ? -1 : b === goal.prefer ? 1 : 0)
+      || Number(direct(b)) - Number(direct(a))
+      || (big(held[b]) > big(held[a]) ? 1 : big(held[b]) < big(held[a]) ? -1 : 0));
+  let stalled = null;
+  let unread = false;
+  for (const S of sources) {
+    const route = routeMove({ from: S, to: T, quantity: need, accepts, lanes: ledgers });
+    if (!route) continue;
+    const node = nodeOf(S);
+    const view = gas[node];
+    const ok = canWrite(view, { process: S, action: 'Ledger-Move', writes: moveWrites });
+    if (ok === undefined) { unread = true; continue; }
+    if (ok) return { kind: 'move', from: S, to: route[0].to, quantity: need, node, via: route.length > 1 };
+    // This node cannot pay for the move: fuel it from the same ledger (its desk's deposit is free).
+    const fuel = flow.fuel?.[node];
+    if (fuel && !(view?.account && paidIn(view.account, S) > BigInt(fuel.paid))) {
+      if (now - Number(fuel.at) <= stallMs) return { kind: 'wait', stage: 'gas', node, stalled: false };
+      stalled = node;
+      continue;
+    }
+    if (view?.prices?.['pay-order']?.[0] !== S) continue;
+    if (!canWrite(view, { process: S, action: 'Transfer', recipient: view.prices.desk ?? null })) continue;
+    const fuelAtoms = fuelAmount(view.prices, S);
+    if (big(held[S]) < need + fuelAtoms) continue;
+    return { kind: 'fuel', node, ledger: S, amount: fuelAtoms };
+  }
+  if (stalled) return { kind: 'wait', stage: 'gas', node: stalled, stalled: true };
+  if (unread) return { kind: 'wait', stage: 'read' };
+  const elsewhere = ledgers.reduce((sum, l) => (l.id === T || !held[l.id] ? sum : sum + big(held[l.id])), 0n);
+  return { kind: 'short', reason: elsewhere > 0n ? 'insufficient' : 'nothing' };
 }
 
 /** The MoveId a `Ledger-Move` reply carries, or a thrown reason (the ledger's own words when it refused). */

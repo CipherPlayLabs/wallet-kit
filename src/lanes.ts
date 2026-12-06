@@ -1,0 +1,227 @@
+/**
+ * @paralith/wallet-kit/lanes -- a token on several ledgers ("lanes"), one per
+ * node, and getting it where it has to be. No React.
+ *
+ *   const lanes = createLanes({ ledgers, root });
+ *   await lanes.balances(address)                      // atoms on every ledger
+ *   lanes.route(from, to, quantity, await lanes.accepts())  // one hop, or two through L1
+ *   await lanes.move({ from, to, quantity })           // ONE Ledger-Move, signed here, sent to `from`'s own node
+ *   await lanes.moves(address)                         // every move, with where it stands
+ *   await lanes.fund({ address, goal })                // the gas planner, driven to the end
+ *
+ * Writes are signed by the connected AO wallet (`getWallet`) unless a
+ * `signer` is given, and scheduled on the node that runs the process --
+ * whichever node the site itself is on.
+ */
+import { getWallet } from './ao-wallet';
+import { depositGas, readGasAccount, readGasPrices } from './gas/client/gas.mjs';
+import {
+  acceptsOf, ledgerMoveTags, moveIdOf, movesOf, nextGasStep, paidIn, readPublished, routeMove,
+  type Accepts, type FlowState, type GasGoal, type GasStep, type GasView, type MoveStage, type PublishedMove, type SentMove,
+} from './gas/client/lanes.mjs';
+import { sendAndReply } from './gas/client/transport.mjs';
+import { readHeldAtoms } from './gas/client/token-placement.mjs';
+
+export * from './gas/client/lanes.mjs';
+export { readReply, sendAndReply, sendSigned, scheduleSigned, parseReply } from './gas/client/transport.mjs';
+
+/** One ledger of the token, on the node that runs it. */
+export interface Ledger { name: string; id: string; node: string }
+/** Anything that signs an ANS-104 item as ArConnect does. */
+export interface Signer { signDataItem(item: { data: string | Uint8Array; target?: string; tags?: Array<{ name: string; value: string }> }): Promise<ArrayBuffer> }
+
+export interface LanesOptions {
+  ledgers: Ledger[];
+  /** The root whose `bridgeinfo` says which ledger takes moves from which. Absent: every ledger takes every other. */
+  root?: { id: string; node: string };
+  /** Signs every write; default the connected AO wallet. */
+  signer?: () => Signer | null;
+  fetch?: typeof fetch;
+}
+
+/** Everything `nextGasStep` reads, but the flow. */
+export interface LaneState {
+  held: Record<string, bigint | null>;
+  accepts: Accepts | null;
+  moves: PublishedMove[];
+  gas: Record<string, GasView | null | undefined>;
+}
+
+const ACCEPTS_MS = 5 * 60_000;
+const FUND_MS = 5_000;
+const clean = (node: string) => node.trim().replace(/\/+$/, '');
+const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+  const t = setTimeout(resolve, ms);
+  signal?.addEventListener('abort', () => { clearTimeout(t); reject(signal.reason); }, { once: true });
+});
+
+export function createLanes(options: LanesOptions) {
+  const ledgers = options.ledgers.map((l) => ({ ...l, node: clean(l.node) }));
+  const root = options.root ? { ...options.root, node: clean(options.root.node) } : undefined;
+  const f = options.fetch ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args));
+  const signerOf = (given?: Signer | null) => {
+    const s = given ?? options.signer?.() ?? getWallet();
+    if (!s) throw new Error('Connect a wallet first.');
+    return s as Signer;
+  };
+  const ledger = (id: string) => ledgers.find((l) => l.id === id);
+  const read = (node: string, pid: string, key: string) => readPublished(node, pid, key, { fetch: f });
+  let graph: { at: number; value: Accepts | null } | null = null;
+
+  const api = {
+    ledgers,
+    ledger,
+
+    /** Atoms `address` holds on every ledger: null where a ledger cannot be read. */
+    async balances(address: string): Promise<Record<string, bigint | null>> {
+      return Object.fromEntries(await Promise.all(ledgers.map(async (l) => {
+        try {
+          const { atoms } = await readHeldAtoms('probe', (key) => read(l.node, l.id, key), address);
+          return [l.id, atoms === null ? null : BigInt(atoms)] as const;
+        } catch { return [l.id, null] as const; }
+      })));
+    },
+
+    /** Which ledger takes moves from which (the root's `bridgeinfo`), read at most every few minutes. */
+    async accepts(fresh = false): Promise<Accepts | null> {
+      if (!root) return Object.fromEntries(ledgers.map((l) => [l.id, ledgers.filter((o) => o.id !== l.id).map((o) => o.id)]));
+      if (!fresh && graph && Date.now() - graph.at < ACCEPTS_MS && graph.value) return graph.value;
+      const value = acceptsOf(await read(root.node, root.id, 'bridgeinfo').catch(() => null));
+      graph = { at: Date.now(), value: value ?? graph?.value ?? null };
+      return graph.value;
+    },
+
+    /** The Ledger-Moves that carry `quantity` from `from` to `to`: one, or two through a ledger both ends accept. */
+    route(from: string, to: string, quantity: bigint, accepts: Accepts | null) {
+      return accepts ? routeMove({ from, to, quantity, accepts, lanes: ledgers }) : null;
+    },
+
+    /** `address`'s moves as the ledgers and the root publish them, each with its stage. */
+    async moves(address: string): Promise<PublishedMove[]> {
+      const [rows, receipts, info] = await Promise.all([
+        Promise.all(ledgers.map(async (l) => [l.id, await read(l.node, l.id, 'lanemoves').catch(() => null)] as const)),
+        root ? read(root.node, root.id, 'ledgermoves').catch(() => null) : [],
+        Promise.all(ledgers.map(async (l) => [l.id, await read(l.node, l.id, 'laneinfo').catch(() => null)] as const)),
+      ]);
+      return movesOf({
+        address, moves: Object.fromEntries(rows), root: receipts ?? [],
+        info: Object.fromEntries(info) as Record<string, { moveCredit?: { floor: number; above: number[] } } | null>,
+      });
+    },
+
+    /** Where one move stands, or null when it is not (or no longer) published. */
+    async follow(move: { from: string; id: string }, address: string): Promise<MoveStage | null> {
+      return (await api.moves(address)).find((m) => m.from === move.from && m.id === move.id)?.stage ?? null;
+    },
+
+    /** The wallet's gas on `node`: null where the node charges nothing, undefined when it cannot be read. */
+    async gas(node: string, address: string): Promise<GasView | null | undefined> {
+      try {
+        const [prices, account] = await Promise.all([readGasPrices(node, { fetch: f }), readGasAccount(node, address, { fetch: f })]);
+        return prices ? { prices, account } : null;
+      } catch { return undefined; }
+    },
+
+    /** Everything the planner reads, for `address` (gas on every ledger's node, and `also`). */
+    async state(address: string, also: string[] = []): Promise<LaneState> {
+      const nodes = [...new Set([...ledgers.map((l) => clean(l.node)), ...also.map(clean)])];
+      const [held, accepts, moves, gas] = await Promise.all([
+        api.balances(address), api.accepts(), api.moves(address),
+        Promise.all(nodes.map(async (n) => [n, await api.gas(n, address)] as const)),
+      ]);
+      return { held, accepts, moves, gas: Object.fromEntries(gas) };
+    },
+
+    /**
+     * ONE Ledger-Move of `quantity` from ledger `from` to ledger `to`, signed
+     * by the wallet and sent to `from`'s own node. Resolves once the ledger has
+     * taken it (its MoveId); throws the ledger's own reason when it refuses.
+     * Route first: a destination that does not accept `from` refuses it at the
+     * root, which refunds it.
+     */
+    async move({ from, to, quantity, signer }: { from: string; to: string; quantity: bigint; signer?: Signer }): Promise<SentMove & { slot: number }> {
+      const l = ledger(from);
+      if (!l) throw new Error(`Not a ledger here: ${from}`);
+      const { slot, reply } = await sendAndReply({ node: l.node, process: l.id, tags: ledgerMoveTags({ to, quantity }), signer: signerOf(signer), fetch: f });
+      return { from, to, quantity: quantity.toString(), id: moveIdOf(reply), at: Date.now(), slot };
+    },
+
+    /** A gas deposit on `node` (to the desk it names, in its pay token), signed by the wallet. */
+    async deposit({ node, amount, forWallets, signer }: { node: string; amount: bigint; forWallets?: string[]; signer?: Signer }) {
+      const s = signerOf(signer);
+      const reply = await depositGas({
+        node, amount, forWallets, fetch: f,
+        send: async ({ process, node: to, tags }: { process: string; node: string; tags: Array<{ name: string; value: string }> }) =>
+          (await sendAndReply({ node: to, process, tags, signer: s, fetch: f })).reply,
+      });
+      if (reply && typeof reply === 'object' && 'error' in reply && (reply as { error?: unknown }).error) {
+        throw new Error(String((reply as { error?: unknown }).error));
+      }
+      return reply;
+    },
+
+    /**
+     * Carry out one planner step; returns the flow with what was sent.
+     * `deposit` replaces the kit's own deposit (a site that sends its own).
+     */
+    async run(step: GasStep, { address, flow = {}, signer, deposit, forWallets }: {
+      address: string; flow?: FlowState; signer?: Signer; forWallets?: string[];
+      deposit?: (node: string, amount: bigint, forWallets?: string[]) => Promise<unknown>;
+    }): Promise<FlowState> {
+      if (step.kind === 'move') {
+        const { slot: _slot, ...sent } = await api.move({ from: step.from, to: step.to, quantity: step.quantity, signer });
+        return { ...flow, sent: [...(flow.sent ?? []), sent] };
+      }
+      if (step.kind === 'fuel' || step.kind === 'deposit') {
+        const token = step.ledger;
+        const before = paidIn(await readGasAccount(step.node, address, { fetch: f }), token).toString();
+        const forThem = step.kind === 'deposit' ? forWallets : undefined;
+        if (deposit && step.kind === 'deposit') {
+          const reply = await deposit(step.node, step.amount, forThem);
+          if (reply && typeof reply === 'object' && 'error' in reply && (reply as { error?: unknown }).error) {
+            throw new Error(String((reply as { error?: unknown }).error));
+          }
+        } else {
+          await api.deposit({ node: step.node, amount: step.amount, forWallets: forThem, signer });
+        }
+        const paid = { paid: before, at: Date.now() };
+        return step.kind === 'fuel' ? { ...flow, fuel: { ...(flow.fuel ?? {}), [step.node]: paid } } : { ...flow, deposit: paid };
+      }
+      return flow;
+    },
+
+    /** The next step for `goal` from what is published now. */
+    async plan({ address, goal, flow = {} }: { address: string; goal: GasGoal; flow?: FlowState }) {
+      const g = goal.deposit ? { ...goal, deposit: { ...goal.deposit, node: clean(goal.deposit.node) } } : goal;
+      const state = await api.state(address, g.deposit ? [g.deposit.node] : []);
+      return { state, step: nextGasStep({ goal: g, ledgers, flow, ...state }) };
+    },
+
+    /**
+     * Drive `goal` to its end: plan, sign what is planned, wait, re-plan.
+     * Resolves with the last step: done, short or failed. `onStep` sees every
+     * step and the flow so far (save it to resume after a reload).
+     */
+    async fund({ address, goal, flow = {}, onStep, signal, everyMs = FUND_MS, signer, deposit }: {
+      address: string; goal: GasGoal; flow?: FlowState; signal?: AbortSignal; everyMs?: number; signer?: Signer;
+      onStep?: (step: GasStep, flow: FlowState) => void;
+      deposit?: (node: string, amount: bigint, forWallets?: string[]) => Promise<unknown>;
+    }): Promise<{ step: GasStep; flow: FlowState }> {
+      for (;;) {
+        signal?.throwIfAborted();
+        const { step } = await api.plan({ address, goal, flow });
+        onStep?.(step, flow);
+        if (step.kind === 'done' || step.kind === 'short' || step.kind === 'failed') return { step, flow };
+        if (step.kind === 'move' || step.kind === 'fuel' || step.kind === 'deposit') {
+          flow = await api.run(step, { address, flow, signer, deposit });
+          onStep?.(step, flow);
+          continue;
+        }
+        await sleep(everyMs, signal);
+      }
+    },
+  };
+  return api;
+}
+
+export type Lanes = ReturnType<typeof createLanes>;

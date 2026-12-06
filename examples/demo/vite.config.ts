@@ -10,6 +10,7 @@ export default defineConfig({
     alias: [
       { find: /^@paralith\/wallet-kit\/style\.css$/, replacement: `${src}wallet-kit.css` },
       { find: /^@paralith\/wallet-kit\/gas-style\.css$/, replacement: `${src}gas/gas.css` },
+      { find: /^@paralith\/wallet-kit\/lanes$/, replacement: `${src}lanes.ts` },
       { find: /^@paralith\/wallet-kit$/, replacement: `${src}index.ts` },
     ],
     dedupe: ['react', 'react-dom'],

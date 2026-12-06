@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  acceptsOf, flowStep, inFlight, ledgerMoveTags, moveIdOf, movesOf, paidIn, planMove, readPublished, routeMove,
+  STALL_MS, acceptsOf, fuelAmount, inFlight, ledgerMoveTags, moveIdOf, movesOf, nextGasStep, paidIn, planMove, readPublished, routeMove,
 } from '../src/gas/client/lanes.mjs';
 
 const L1 = '1'.repeat(43), L2 = '2'.repeat(43), L3 = '3'.repeat(43);
@@ -65,43 +65,113 @@ test('a move in flight: locked on its source, then accepted but not yet credited
   assert.ok(!moves.some((m) => m.id === '12'));
 });
 
-const flow = (hops, deposit = String(P)) => ({ to: L3, hops, deposit });
+// The gas planner (nextGasStep): three nodes, each paid in its own lane, as live.
+const N1 = 'https://n1', N2 = 'https://n2', N3 = 'https://n3';
+const LEDGERS = [{ id: L1, node: N1 }, { id: L2, node: N2 }, { id: L3, node: N3 }];
+const DESK = (n) => n.slice(-1).repeat(43);
+const prices = (token, node) => ({
+  classes: { write: 50 }, 'min-share': 50000, 'pay-order': [token], desk: DESK(node),
+  tokens: { [token]: { decimals: 6, rate: [1, 1], symbol: 'PUSD' } },
+  free: [{ action: 'Transfer', process: token, recipient: DESK(node) }],
+});
+const account = (token, { balance = 0, deposited = 0, welcome = 0 } = {}) => ({
+  mode: 'enforce', balances: { [token]: { balance, deposited, credited: 0 } }, welcome: { left: welcome }, 'grants-received': [],
+});
+/** Gas on every node: `w` the welcome writes left on each, `b` the gas balance on each. */
+const gasOf = ({ w = {}, b = {}, d = {} } = {}) => Object.fromEntries(LEDGERS.map((l) => [l.node,
+  { prices: prices(l.id, l.node), account: account(l.id, { welcome: w[l.node] ?? 0, balance: b[l.node] ?? 0, deposited: d[l.node] ?? 0 }) }]));
+const GOAL = { ledger: L3, amount: P, deposit: { node: N3 } };
+const step = (over) => nextGasStep({ goal: GOAL, ledgers: LEDGERS, accepts: ACCEPTS, moves: [], flow: {}, now: 1e9, ...over });
+const held = (h) => ({ [L1]: 0n, [L2]: 0n, [L3]: 0n, ...h });
 
-test('gas flow: each hop is signed only after the one before it was credited, then the deposit', () => {
-  const now = 10_000_000;
-  const f = flow([{ from: L2, to: L1, quantity: String(P) }, { from: L1, to: L3, quantity: String(P) }]);
-  assert.deepEqual(flowStep(f, { now }), { kind: 'move', hop: 0 });
-  // Hop 0 sent; the source has not published it yet.
-  f.hops[0] = { ...f.hops[0], id: '5', at: now };
-  assert.deepEqual(flowStep(f, { now, held: { [L1]: 0n } }), { kind: 'wait', hop: 0, stage: 'root' });
-  const published = (stage) => [{ from: L2, to: L1, quantity: P, id: '5', at: now, stage }];
-  assert.deepEqual(flowStep(f, { now, moves: published('root') }), { kind: 'wait', hop: 0, stage: 'root' });
-  assert.deepEqual(flowStep(f, { now, moves: published('credit') }), { kind: 'wait', hop: 0, stage: 'credit' });
-  assert.deepEqual(flowStep(f, { now, moves: published('done') }), { kind: 'move', hop: 1 });
-  f.hops[1] = { ...f.hops[1], id: '9', at: now };
-  const both = [...published('done'), { from: L1, to: L3, quantity: P, id: '9', at: now, stage: 'done' }];
-  assert.deepEqual(flowStep(f, { now, moves: both }), { kind: 'deposit' });
-  // Deposit sent: waiting for the desk to credit it, honestly, until the account shows it.
-  f.paid = '50000';
-  const account = (deposited) => ({ balances: { [L3]: { deposited, credited: 0 } } });
-  assert.deepEqual(flowStep(f, { now, moves: both, account: account(50000), token: L3 }), { kind: 'wait', stage: 'gas' });
-  assert.deepEqual(flowStep(f, { now, moves: both, account: account(1050000), token: L3 }), { kind: 'done' });
+test('planner: no PUSD anywhere is short, and says so', () => {
+  assert.deepEqual(step({ held: held({}), gas: gasOf() }), { kind: 'short', reason: 'nothing' });
+  assert.deepEqual(step({ held: held({ [L1]: P / 2n }), gas: gasOf() }), { kind: 'short', reason: 'insufficient' });
 });
 
-test('gas flow: a hop the root refused fails the flow instead of moving on', () => {
-  const f = flow([{ from: L1, to: L3, quantity: String(P), id: '3', at: 0 }]);
-  assert.deepEqual(flowStep(f, { moves: [{ from: L1, to: L3, quantity: P, id: '3', at: 0, stage: 'rejected' }] }),
-    { kind: 'failed', hop: 0, reason: 'rejected' });
+test('planner: enough on the gas ledger is just the free deposit, even with no gas at all', () => {
+  assert.deepEqual(step({ held: held({ [L3]: 2n * P }), gas: gasOf() }), { kind: 'deposit', node: N3, ledger: L3, amount: P });
 });
 
-test('gas flow: a hop that left every window counts by the destination balance', () => {
-  const f = flow([{ from: L1, to: L3, quantity: String(P), id: '3', at: 0 }], null);
-  assert.deepEqual(flowStep(f, { now: 1e9, held: { [L3]: 0n } }), { kind: 'wait', hop: 0, stage: 'credit' });
-  assert.deepEqual(flowStep(f, { now: 1e9, held: { [L3]: P } }), { kind: 'done' });
+test('planner: PUSD on L1 with welcome writes on L1\'s node moves straight to L3', () => {
+  assert.deepEqual(step({ held: held({ [L1]: 5n * P }), gas: gasOf({ w: { [N1]: 100 } }) }),
+    { kind: 'move', from: L1, to: L3, quantity: P, node: N1, via: false });
 });
 
-test('gas flow: with enough on the gas ledger already, it is just the deposit', () => {
-  assert.deepEqual(flowStep(flow([])), { kind: 'deposit' });
+test('planner: PUSD only on L2 goes through L1, each hop payable on its own node', () => {
+  // L2 -> L1 first (signed on L2's node).
+  assert.deepEqual(step({ held: held({ [L2]: 5n * P }), gas: gasOf({ w: { [N1]: 100, [N2]: 100 } }) }),
+    { kind: 'move', from: L2, to: L1, quantity: P, node: N2, via: true });
+  // Once it is on L1, the second hop goes from L1's node.
+  assert.deepEqual(step({ held: held({ [L1]: P, [L2]: 4n * P }), gas: gasOf({ w: { [N1]: 100, [N2]: 100 } }) }),
+    { kind: 'move', from: L1, to: L3, quantity: P, node: N1, via: false });
+});
+
+test('planner: a source node that cannot pay for the move is fuelled first, from the same ledger', () => {
+  const s = step({ held: held({ [L2]: 5n * P }), gas: gasOf() });
+  assert.equal(s.kind, 'fuel');
+  assert.equal(s.node, N2);
+  assert.equal(s.ledger, L2);
+  assert.equal(s.amount, 50000n); // the desk's min-share beats 20 writes (1,000 atoms)
+  // A source that cannot cover the move AND the fuel is not used.
+  assert.deepEqual(step({ held: held({ [L2]: P }), gas: gasOf() }), { kind: 'short', reason: 'insufficient' });
+  // With the fuel credited, the move.
+  assert.equal(step({ held: held({ [L2]: 5n * P - 50000n }), gas: gasOf({ b: { [N2]: 50000 }, d: { [N2]: 50000 } }),
+    flow: { fuel: { [N2]: { paid: '0', at: 1e9 } } } }).kind, 'move');
+});
+
+test('planner: a desk slow to credit is waited on, and planned around once it stalls', () => {
+  const both = held({ [L1]: 5n * P, [L2]: 5n * P });
+  // L1's node has no gas, L2's does: L1 is direct, so it is fuelled first...
+  assert.equal(step({ held: both, gas: gasOf({ w: { [N2]: 100 } }) }).kind, 'fuel');
+  // ...the fuel is waited on while it is fresh...
+  const flow = { fuel: { [N1]: { paid: '0', at: 1e9 - 60_000 } } };
+  assert.deepEqual(step({ held: both, gas: gasOf({ w: { [N2]: 100 } }), flow }), { kind: 'wait', stage: 'gas', node: N1, stalled: false });
+  // ...and once stalled, the plan goes the other way: L2 -> L1 on L2's node, which can pay.
+  assert.deepEqual(step({ held: both, gas: gasOf({ w: { [N2]: 100 } }), flow, now: 1e9 + STALL_MS }),
+    { kind: 'move', from: L2, to: L1, quantity: P, node: N2, via: true });
+  // Stalled with no other way: still waiting, marked stalled.
+  assert.deepEqual(step({ held: held({ [L1]: 5n * P }), gas: gasOf(), flow, now: 1e9 + STALL_MS }),
+    { kind: 'wait', stage: 'gas', node: N1, stalled: true });
+  // The target deposit itself waits until the desk shows it, and says when that is slow.
+  const paid = { deposit: { paid: '0', at: 1e9 } };
+  assert.deepEqual(step({ held: held({}), gas: gasOf(), flow: paid }), { kind: 'wait', stage: 'gas', node: N3, stalled: false });
+  assert.deepEqual(step({ held: held({}), gas: gasOf(), flow: paid, now: 1e9 + STALL_MS + 1 }), { kind: 'wait', stage: 'gas', node: N3, stalled: true });
+  assert.deepEqual(step({ held: held({}), gas: gasOf({ d: { [N3]: Number(P) } }), flow: paid }), { kind: 'done' });
+});
+
+test('planner: a move in flight is waited on, never doubled', () => {
+  const moving = [{ from: L1, to: L3, quantity: P, id: '9', at: 0, stage: 'credit' }];
+  assert.deepEqual(step({ held: held({ [L1]: 5n * P }), gas: gasOf({ w: { [N1]: 100 } }), moves: moving }),
+    { kind: 'wait', stage: 'credit', move: moving[0] });
+  // Sent by this flow, not published yet.
+  const sent = { from: L1, to: L3, quantity: String(P), id: '10', at: 1e9 - 1000 };
+  assert.deepEqual(step({ held: held({ [L1]: 5n * P }), gas: gasOf({ w: { [N1]: 100 } }), flow: { sent: [sent] } }),
+    { kind: 'wait', stage: 'root', move: sent });
+  // An exit to the root is not a lane move and does not hold the plan up.
+  const exit = [{ from: L1, to: 'R'.repeat(43), quantity: P, id: '11', at: 0, stage: 'root' }];
+  assert.equal(step({ held: held({ [L1]: 5n * P }), gas: gasOf({ w: { [N1]: 100 } }), moves: exit }).kind, 'move');
+  // A move the root refused fails the flow.
+  const refused = [{ from: L1, to: L3, quantity: P, id: '10', at: 0, stage: 'rejected' }];
+  assert.deepEqual(step({ held: held({ [L1]: 5n * P }), gas: gasOf({ w: { [N1]: 100 } }), moves: refused, flow: { sent: [sent] } }),
+    { kind: 'failed', move: sent });
+});
+
+test('planner: a move with no deposit (Move here) is done once it arrives, from the ledger asked for', () => {
+  const goal = { ledger: L3, amount: 3n * P, deposit: null, prefer: L2 };
+  const h = held({ [L1]: 9n * P, [L2]: 3n * P });
+  assert.deepEqual(step({ goal, held: h, gas: gasOf({ w: { [N1]: 100, [N2]: 100 } }) }),
+    { kind: 'move', from: L2, to: L1, quantity: 3n * P, node: N2, via: true });
+  assert.deepEqual(step({ goal, held: held({ [L3]: 3n * P }), gas: gasOf() }), { kind: 'done' });
+});
+
+test('planner: a node in shadow or without gas charges nothing; unread gas waits', () => {
+  const shadow = gasOf();
+  shadow[N1].account.mode = 'shadow';
+  assert.equal(step({ held: held({ [L1]: 5n * P }), gas: shadow }).kind, 'move');
+  assert.equal(step({ held: held({ [L1]: 5n * P }), gas: { ...gasOf(), [N1]: null } }).kind, 'move');
+  assert.deepEqual(step({ held: held({ [L1]: 5n * P }), gas: { [N3]: gasOf()[N3] } }), { kind: 'wait', stage: 'read' });
+  assert.equal(fuelAmount(prices(L1, N1), L1), 50000n);
   assert.equal(paidIn({ balances: { [L3]: { deposited: 7, credited: '3' } } }, L3), 10n);
 });
 
