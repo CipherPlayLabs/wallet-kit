@@ -546,10 +546,17 @@ export function gasRevokeTags({ grantee }) {
   return [{ name: 'Action', value: 'Gas.Revoke' }, { name: 'Grantee', value: grantee }];
 }
 
-function deskOf({ node, desk, graph }) {
-  const id = desk ?? gasDeskFor(node, graph ?? registeredGraph);
-  if (!ADDRESS.test(String(id ?? ''))) throw new Error(`Gas is not live on ${cleanNode(node) || 'this node'}`);
-  return id;
+/**
+ * The desk to pay on `node`: the one given, else the graph's, else the one the
+ * node itself names in its price table (read when not passed in). The node is
+ * the authority; a graph only saves the read.
+ */
+async function deskOf({ node, desk, graph, prices = null, fetch: fetchImpl }) {
+  const listed = desk ?? gasDeskFor(node, graph ?? registeredGraph);
+  if (ADDRESS.test(String(listed ?? ''))) return listed;
+  const table = prices ?? await readGasPrices(node, fetchImpl ? { fetch: fetchImpl } : {});
+  if (!ADDRESS.test(String(table?.desk ?? ''))) throw new Error(`Gas is not live on ${cleanNode(node) || 'this node'}`);
+  return table.desk;
 }
 
 /**
@@ -564,9 +571,9 @@ export async function depositGas({
   desk = null, token = null, prices = null, graph = null, send, fetch: fetchImpl,
 }) {
   if (typeof send !== 'function') throw new Error('depositGas needs a send');
-  const to = deskOf({ node, desk, graph });
   const table = prices ?? await readGasPrices(node, fetchImpl ? { fetch: fetchImpl } : {});
   if (!table) throw new Error(`Gas is not live on ${cleanNode(node)}`);
+  const to = await deskOf({ node, desk, graph, prices: table });
   if (table.desk && table.desk !== to) {
     throw new Error(`${cleanNode(node)} charges against desk ${table.desk}, not ${to}: refresh the graph`);
   }
@@ -579,13 +586,13 @@ export async function depositGas({
 }
 
 /** Let `grantee` spend up to `limit` of the signer's gas on `node`. */
-export async function grantGas({ node, grantee, limit, expires = null, token = null, desk = null, graph = null, send }) {
+export async function grantGas({ node, grantee, limit, expires = null, token = null, desk = null, graph = null, send, fetch }) {
   if (typeof send !== 'function') throw new Error('grantGas needs a send');
-  return send({ process: deskOf({ node, desk, graph }), node: cleanNode(node), tags: gasGrantTags({ grantee, limit, expires, token }) });
+  return send({ process: await deskOf({ node, desk, graph, fetch }), node: cleanNode(node), tags: gasGrantTags({ grantee, limit, expires, token }) });
 }
 
 /** Withdraw a grant made with `grantGas`. */
-export async function revokeGas({ node, grantee, desk = null, graph = null, send }) {
+export async function revokeGas({ node, grantee, desk = null, graph = null, send, fetch }) {
   if (typeof send !== 'function') throw new Error('revokeGas needs a send');
-  return send({ process: deskOf({ node, desk, graph }), node: cleanNode(node), tags: gasRevokeTags({ grantee }) });
+  return send({ process: await deskOf({ node, desk, graph, fetch }), node: cleanNode(node), tags: gasRevokeTags({ grantee }) });
 }

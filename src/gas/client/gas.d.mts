@@ -161,8 +161,8 @@ export function depositGas<R = unknown>(args: {
 }): Promise<R>;
 export function grantGas<R = unknown>(args: {
   node: string; grantee: string; limit: Amount; expires?: Amount | null; token?: string | null;
-  desk?: string | null; graph?: unknown; send: GasSend<R>;
+  desk?: string | null; graph?: unknown; send: GasSend<R>; fetch?: FetchLike;
 }): Promise<R>;
 export function revokeGas<R = unknown>(args: {
-  node: string; grantee: string; desk?: string | null; graph?: unknown; send: GasSend<R>;
+  node: string; grantee: string; desk?: string | null; graph?: unknown; send: GasSend<R>; fetch?: FetchLike;
 }): Promise<R>;
