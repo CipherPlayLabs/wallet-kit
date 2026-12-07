@@ -235,8 +235,12 @@ const big = (v) => (v === null || v === undefined ? null : BigInt(v));
  * Every write it plans is payable when planned: a move only from a node where
  * the wallet can pay for it (else that node is fuelled from the same ledger
  * first, by its desk's free deposit), and a source must hold the move AND the
- * fuel. Nothing moves while another move of this wallet is on its way, so
- * nothing leaves a ledger before it has arrived there.
+ * fuel. A route's later hops are paid the same way: what leaves the source
+ * also carries the fuel their nodes will take (a route whose later node could
+ * pay for nothing is not used), and on an explicit move a later hop's node
+ * takes its fuel out of what passes through. Nothing moves while another move
+ * of this wallet is on its way, so nothing leaves a ledger before it has
+ * arrived there.
  */
 export function nextGasStep({
   goal, ledgers, held = {}, accepts = null, gas = {}, moves = [], flow = {},
@@ -278,14 +282,20 @@ export function nextGasStep({
         if (held[h.from] === undefined) return { kind: 'wait', stage: 'read' };
         const have = held[h.from] === null ? null : big(held[h.from]);
         // Hop 1 carries the quantity asked (with `all`, whatever the source holds, up to it, less any
-        // fuel); every later hop carries what the hop before it actually sent.
+        // fuel); every later hop carries what the hop before it actually sent, less any fuel its own
+        // node took out of it on arrival.
         const asked = hop === 0 ? BigInt(h.quantity) : BigInt(sent[hop - 1].quantity);
-        const q = hop === 0 && goal.move.all && have !== null && have < asked ? have : asked;
+        const taken = hop > 0 ? BigInt(flow.fuel?.[node]?.amount ?? '0') : 0n;
+        const q = hop === 0 && goal.move.all && have !== null && have < asked ? have
+          : taken > 0n && taken < asked ? asked - taken : asked;
         const ok = canWrite(view, { process: h.from, action: 'Ledger-Move', writes: moveWrites });
         if (ok === undefined) return { kind: 'wait', stage: 'read' };
         if (q <= 0n || (have !== null && have < q)) return { kind: 'short', reason: 'insufficient', hop, of };
         if (ok) return { kind: 'move', from: h.from, to: h.to, quantity: q, node, via: of > 1, hop, of };
-        const spare = hop === 0 && goal.move.all && view?.prices && have !== null ? have - fuelAmount(view.prices, h.from) : q;
+        // A hop whose node cannot pay takes its fuel out of what passes through: an arrival that could
+        // not pay for its own next move used to strand here.
+        const fuelable = hop > 0 || Boolean(goal.move.all);
+        const spare = fuelable && view?.prices && have !== null ? have - fuelAmount(view.prices, h.from) : q;
         const f = spare > 0n ? fuelFor(h.from, node, view, spare < q ? spare : q) : null;
         if (f === 'stalled') return { kind: 'wait', stage: 'gas', node, stalled: true, hop, of };
         return f ? { ...f, hop, of } : { kind: 'short', reason: 'unpayable', node, hop, of };
@@ -337,13 +347,32 @@ export function nextGasStep({
   for (const S of sources) {
     const route = routeMove({ from: S, to: T, quantity: need, accepts, lanes: ledgers });
     if (!route) continue;
+    // Each hop is signed where the money will then be, so what leaves S must
+    // also carry the fuel the later hops' nodes will take: an arrival that
+    // cannot pay for its own next move is stranded (where a two-hop top-up
+    // used to stop).
+    let laterFuel = 0n;
+    let blocked = false;
+    for (const h of route.slice(1)) {
+      const vView = gas[nodeOf(h.from)];
+      const can = canWrite(vView, { process: h.from, action: 'Ledger-Move', writes: moveWrites });
+      if (can === undefined) { unread = true; blocked = true; break; }
+      if (can) continue;
+      const payable = vView?.prices?.['pay-order']?.[0] === h.from
+        && canWrite(vView, { process: h.from, action: 'Transfer', recipient: vView.prices.desk ?? null });
+      if (!payable) { blocked = true; break; }
+      laterFuel += fuelAmount(vView.prices, h.from);
+    }
+    if (blocked) continue;
+    const carry = need + laterFuel;
+    if (big(held[S]) < carry) continue;
     const node = nodeOf(S);
     const view = gas[node];
     const ok = canWrite(view, { process: S, action: 'Ledger-Move', writes: moveWrites });
     if (ok === undefined) { unread = true; continue; }
-    if (ok) return { kind: 'move', from: S, to: route[0].to, quantity: need, node, via: route.length > 1 };
+    if (ok) return { kind: 'move', from: S, to: route[0].to, quantity: carry, node, via: route.length > 1 };
     // This node cannot pay for the move: fuel it from the same ledger (its desk's deposit is free).
-    const f = fuelFor(S, node, view, need);
+    const f = fuelFor(S, node, view, carry);
     if (f === 'stalled') { stalled = node; continue; }
     if (f) return f;
   }

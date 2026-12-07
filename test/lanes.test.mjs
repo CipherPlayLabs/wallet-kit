@@ -139,9 +139,10 @@ test('planner: a desk slow to credit is waited on, and planned around once it st
   // ...the fuel is waited on while it is fresh...
   const flow = { fuel: { [N1]: { paid: '0', at: 1e9 - 60_000 } } };
   assert.deepEqual(step({ held: both, gas: gasOf({ w: { [N2]: 100 } }), flow }), { kind: 'wait', stage: 'gas', node: N1, stalled: false });
-  // ...and once stalled, the plan goes the other way: L2 -> L1 on L2's node, which can pay.
+  // ...and once stalled, the plan goes the other way: L2 -> L1 on L2's node, which can pay,
+  // carrying the fuel L1's node will take from the arrival (its desk is the stalled one).
   assert.deepEqual(step({ held: both, gas: gasOf({ w: { [N2]: 100 } }), flow, now: 1e9 + STALL_MS }),
-    { kind: 'move', from: L2, to: L1, quantity: P, node: N2, via: true });
+    { kind: 'move', from: L2, to: L1, quantity: P + 50000n, node: N2, via: true });
   // Stalled with no other way: still waiting, marked stalled.
   assert.deepEqual(step({ held: held({ [L1]: 5n * P }), gas: gasOf(), flow, now: 1e9 + STALL_MS }),
     { kind: 'wait', stage: 'gas', node: N1, stalled: true });
@@ -326,4 +327,30 @@ test('live graph (2026-12-06): L1 -> L3 is one Ledger-Move straight to L3, and t
   assert.equal(s.to, L3);
   assert.equal(s.via, false);
   assert.deepEqual(ledgerMoveTags({ to: s.to, quantity: s.quantity }).find((t) => t.name === 'Destination').value, L3);
+});
+
+test('a two-hop top-up carries the via node\'s fuel, and skips a source that cannot', () => {
+  // PUSD only on L2, welcome only on L2's node: what leaves L2 carries L1's fuel.
+  assert.deepEqual(step({ held: held({ [L2]: 5n * P }), gas: gasOf({ w: { [N2]: 100 } }) }),
+    { kind: 'move', from: L2, to: L1, quantity: P + 50000n, node: N2, via: true });
+  // Arrived on L1 with the fuel: L1's node is fuelled from it, then the move of the need alone.
+  assert.deepEqual(step({ held: held({ [L1]: P + 50000n }), gas: gasOf() }),
+    { kind: 'fuel', node: N1, ledger: L1, amount: 50000n });
+  assert.equal(step({ held: held({ [L1]: P }), gas: gasOf({ b: { [N1]: 50000 }, d: { [N1]: 50000 } }),
+    flow: { fuel: { [N1]: { paid: '0', at: 1e9 } } } }).quantity, P);
+  // A source that covers the need but not the via node's fuel is not used: nothing strands mid-route.
+  assert.deepEqual(step({ held: held({ [L2]: P }), gas: gasOf({ w: { [N2]: 100 } }) }),
+    { kind: 'short', reason: 'insufficient' });
+});
+
+test('route: a later hop\'s node takes its fuel out of what passes through', () => {
+  const sent = [{ from: L2, to: L1, quantity: String(3n * P), id: '4', at: 1e9, done: true }];
+  // Arrived on L1 with no welcome there: hop 2's node is fuelled from the arrival itself.
+  assert.deepEqual(step({ goal: MOVE, gas: gasOf({ w: { [N2]: 100 } }), held: held({ [L1]: 3n * P }), flow: { route: ROUTE, sent } }),
+    { kind: 'fuel', node: N1, ledger: L1, amount: 50000n, hop: 1, of: 2 });
+  // Fuelled: hop 2 sends the remainder.
+  const flow = { route: ROUTE, sent, fuel: { [N1]: { paid: '0', at: 1e9, amount: '50000' } } };
+  assert.deepEqual(step({ goal: MOVE, gas: gasOf({ w: { [N2]: 100 }, b: { [N1]: 50000 }, d: { [N1]: 50000 } }),
+    held: held({ [L1]: 3n * P - 50000n }), flow }),
+    { kind: 'move', from: L1, to: L3, quantity: 3n * P - 50000n, node: N1, via: true, hop: 1, of: 2 });
 });

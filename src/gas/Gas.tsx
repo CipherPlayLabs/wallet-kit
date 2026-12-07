@@ -260,10 +260,14 @@ export function Gas({ node: siteNode, nodes: declared, desk, deposit: siteDeposi
   }), [JSON.stringify(all), moving?.text, moving?.tone]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A flow the wallet started asks for its next signature as soon as that step is ready: the
-  // dialog opens (it signs only while open), so nobody has to come back for it.
-  const needsSign = Boolean(lanes?.flow && !lanes.error && lanes.step
-    && (lanes.step.kind === 'move' || lanes.step.kind === 'fuel' || lanes.step.kind === 'deposit'));
-  useEffect(() => { if (needsSign) setOpen(true); }, [needsSign]);
+  // dialog opens (it signs only while open), so nobody has to come back for it. Keyed by the
+  // step, so a dialog closed on one step still opens for the next, and a reloaded page picks
+  // its saved flow back up.
+  const ready = lanes?.flow && !lanes.error ? lanes.step : null;
+  const signKey = ready && (ready.kind === 'move' || ready.kind === 'fuel' || ready.kind === 'deposit')
+    ? [ready.kind, ready.node, 'from' in ready ? ready.from : ready.ledger, 'hop' in ready ? ready.hop ?? '' : ''].join('|')
+    : '';
+  useEffect(() => { if (signKey) setOpen(true); }, [signKey]);
   useWalletExtension('gas', address ? {
     items: [{
       id: 'gas', label: 'Gas', icon: Glyph.bolt, order: 100, run: menu.open,

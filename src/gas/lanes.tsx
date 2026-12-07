@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GAS_CHANGED_EVENT, isGasRequired } from './client/gas.mjs';
 import { formatUnits } from './client/gas-view.mjs';
-import { freeWrite, inFlight, markDone, nextGasStep, routeMove, type Accepts, type FlowState, type GasGoal, type GasStep, type PublishedMove } from './client/lanes.mjs';
+import { STALL_MS, freeWrite, inFlight, markDone, nextGasStep, routeMove, type Accepts, type FlowState, type GasGoal, type GasStep, type PublishedMove } from './client/lanes.mjs';
 import { createLanes, type LaneState, type Ledger, type Signer } from '../lanes';
 import { classify, messageOf } from '../errors';
 
@@ -264,8 +264,9 @@ export function FlowSteps({ lanes, decimals, symbol }: { lanes: Lanes; decimals:
   const rows: Array<{ key: string; label: string; state: string; tone: Tone }> = [];
   for (const m of flow.state.sent ?? []) {
     const stage = m.done ? 'done' : lanes.moves.find((p) => p.from === m.from && p.id === m.id)?.stage ?? 'root';
+    const slow = (stage === 'root' || stage === 'credit') && Date.now() - Number(m.at) > STALL_MS;
     rows.push({ key: `m${m.from}${m.id}`, label: moveLabel(m.from, m.to, m.quantity),
-      state: STAGE[stage], tone: stage === 'done' ? 'good' : stage === 'rejected' ? 'bad' : 'warn' });
+      state: slow ? `${STAGE[stage]} · slow` : STAGE[stage], tone: stage === 'done' ? 'good' : stage === 'rejected' ? 'bad' : 'warn' });
   }
   for (const node of Object.keys(flow.state.fuel ?? {})) {
     const w = waitingOn(node);
