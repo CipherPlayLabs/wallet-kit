@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GAS_CHANGED_EVENT, isGasRequired } from './client/gas.mjs';
 import { formatUnits } from './client/gas-view.mjs';
-import { STALL_MS, freeWrite, inFlight, markDone, nextGasStep, routeMove, type Accepts, type FlowState, type GasGoal, type GasStep, type PublishedMove } from './client/lanes.mjs';
+import { STALL_MS, adoptMoves, freeWrite, inFlight, markDone, nextGasStep, routeMove, type Accepts, type FlowState, type GasGoal, type GasStep, type PublishedMove } from './client/lanes.mjs';
 import { createLanes, type LaneState, type Ledger, type Signer } from '../lanes';
 import { classify, messageOf } from '../errors';
 
@@ -145,12 +145,30 @@ export function useLanes({ config, address, nodes, watch, deposit, noWelcome = {
   const plan = useCallback((goal: GasGoal, sent: FlowState = {}) => nextGasStep({ goal, ledgers, flow: sent, ...state, gas }), [ledgers, state, gas]);
   const step = useMemo(() => (flow ? plan(flow.goal, flow.state) : null), [flow, plan]);
 
-  // A hop the ledgers show credited stays done in the flow once it leaves their windows.
+  // A hop the ledgers show credited stays done in the flow once it leaves their
+  // windows; one sent without an id (its reply timed out) keeps the id its
+  // ledger now publishes for it.
   useEffect(() => {
     if (!flow) return;
-    const next = markDone(flow.state, state.moves);
+    const next = markDone(adoptMoves(flow.state, state.moves), state.moves);
     if (next !== flow.state) setFlow({ ...flow, state: next });
   }, [state.moves]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A sent move still without an id: re-read its slot; a refusal there means
+  // nothing moved, so the entry is dropped and the flow stops with the reason.
+  useEffect(() => {
+    if (!api || !flow?.state.sent?.some((s) => s.id === undefined)) return undefined;
+    let stale = false;
+    void (async () => {
+      try {
+        const r = await api.resolve(flow.state);
+        if (stale) return;
+        if (r.flow !== flow.state) setFlow({ ...flow, state: r.flow });
+        if (r.refused) setError(r.refused.reason);
+      } catch { /* read again on the next poll */ }
+    })();
+    return () => { stale = true; };
+  }, [api, flow, state.moves]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Done: the next queued goal, or say so for a moment, then forget the flow.
   useEffect(() => {
@@ -265,7 +283,7 @@ export function FlowSteps({ lanes, decimals, symbol }: { lanes: Lanes; decimals:
   for (const m of flow.state.sent ?? []) {
     const stage = m.done ? 'done' : lanes.moves.find((p) => p.from === m.from && p.id === m.id)?.stage ?? 'root';
     const slow = (stage === 'root' || stage === 'credit') && Date.now() - Number(m.at) > STALL_MS;
-    rows.push({ key: `m${m.from}${m.id}`, label: moveLabel(m.from, m.to, m.quantity),
+    rows.push({ key: `m${m.from}${m.id ?? `s${m.slot}`}`, label: moveLabel(m.from, m.to, m.quantity),
       state: slow ? `${STAGE[stage]} · slow` : STAGE[stage], tone: stage === 'done' ? 'good' : stage === 'rejected' ? 'bad' : 'warn' });
   }
   for (const node of Object.keys(flow.state.fuel ?? {})) {

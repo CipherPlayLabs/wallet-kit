@@ -155,6 +155,33 @@ export function markDone(flow, moves) {
   return { ...flow, sent: sent.map((s) => (s.done || !list(moves).some((m) => m.from === s.from && m.id === s.id && m.stage === 'done') ? s : { ...s, done: true })) };
 }
 
+/**
+ * `flow` with every sent move recorded before its reply was read (it has no
+ * MoveId) matched to the move its ledger now publishes: same source,
+ * destination and quantity, no older than the signing (less clock slack
+ * between the browser and the scheduler), and not claimed by another sent
+ * entry. The newest such move is adopted, so a retry keeps following a move
+ * whose reply never came instead of signing it again.
+ */
+export function adoptMoves(flow, moves) {
+  const sent = list(flow?.sent);
+  if (!sent.some((s) => s.id === undefined)) return flow;
+  const claimed = new Set(sent.filter((s) => s.id !== undefined).map((s) => `${s.from}|${s.id}`));
+  let changed = false;
+  const next = sent.map((s) => {
+    if (s.id !== undefined) return s;
+    const m = list(moves).find((x) => x.from === s.from && x.to === s.to
+      && String(x.quantity) === String(s.quantity)
+      && Number(x.at) + UNPUBLISHED_MS >= Number(s.at)
+      && !claimed.has(`${x.from}|${x.id}`));
+    if (!m) return s;
+    claimed.add(`${m.from}|${m.id}`);
+    changed = true;
+    return { ...s, id: m.id };
+  });
+  return changed ? { ...flow, sent: next } : flow;
+}
+
 /** Moves still on their way: locked on the source, or accepted and not yet credited. */
 export const inFlight = (moves) => list(moves).filter((m) => m.stage === 'root' || m.stage === 'credit');
 
@@ -218,7 +245,9 @@ const big = (v) => (v === null || v === undefined ? null : BigInt(v));
  *   gas     per node: { prices, account }, null where it charges nothing, undefined unread
  *   moves   this wallet's moves as published (movesOf)
  *   flow    what this flow already sent: { route?: [{ from, to, quantity }],
- *           sent: [{ from, to, quantity, id, at, done? }] (hop i of a route is sent[i]),
+ *           sent: [{ from, to, quantity, id?, at, slot?, done? }] (hop i of a
+ *           route is sent[i]; no `id` when the reply timed out — the move is
+ *           scheduled at `slot` and is waited on, never resent),
  *           fuel: { [node]: { paid, at } }, deposit: { paid, at } | null }
  *
  * Returns one of
@@ -250,7 +279,9 @@ export function nextGasStep({
   const amount = BigInt(goal.amount);
   const target = goal.deposit?.node ?? null;
   const nodeOf = (id) => ledgers.find((l) => l.id === id)?.node;
-  const sent = list(flow.sent);
+  // A sent move whose reply was never read carries no MoveId until the ledger
+  // publishes it: adopt those first, so they match like any other.
+  const sent = list(adoptMoves(flow, moves).sent);
 
   // Fuel for source ledger `S`'s node when the wallet cannot pay for its move
   // there: a step, a wait, 'stalled', or null when that node cannot be fuelled from `S`.
@@ -304,8 +335,10 @@ export function nextGasStep({
       const m = list(moves).find((x) => x.from === s.from && x.id === s.id);
       if (m?.stage === 'rejected') return { kind: 'failed', move: s, hop, of };
       if (m?.stage === 'done') continue;
-      // Not credited, or not seen: never assumed done.
-      return { kind: 'wait', stage: m?.stage ?? (now - Number(s.at) < UNPUBLISHED_MS ? 'root' : 'credit'), move: m ?? s, hop, of };
+      // Not credited, or not seen: never assumed done. One with no MoveId is
+      // scheduled but unconfirmed, so it stays at the root however old it is:
+      // it may still publish on a backlogged node, and it must never be resent.
+      return { kind: 'wait', stage: m?.stage ?? (s.id === undefined || now - Number(s.at) < UNPUBLISHED_MS ? 'root' : 'credit'), move: m ?? s, hop, of };
     }
     return { kind: 'done' };
   }
@@ -321,7 +354,8 @@ export function nextGasStep({
   const refused = sent.find((s) => list(moves).some((m) => m.from === s.from && m.id === s.id && m.stage === 'rejected'));
   if (refused) return { kind: 'failed', move: refused };
   const moving = inFlight(moves).filter((m) => nodeOf(m.to))[0]
-    ?? sent.find((s) => !s.done && !list(moves).some((m) => m.from === s.from && m.id === s.id) && now - Number(s.at) < UNPUBLISHED_MS);
+    ?? sent.find((s) => !s.done && !list(moves).some((m) => m.from === s.from && m.id === s.id)
+      && (s.id === undefined || now - Number(s.at) < UNPUBLISHED_MS));
   if (moving) return { kind: 'wait', stage: moving.stage ?? 'root', move: moving };
 
   if (!accepts || ledgers.some((l) => held[l.id] === undefined) || held[T] === null) return { kind: 'wait', stage: 'read' };

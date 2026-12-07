@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  STALL_MS, acceptsOf, fuelAmount, fundNodes, sessionWrites, inFlight, markDone, ledgerMoveTags, moveIdOf, movesOf, nextGasStep, paidIn, planMove, readPublished, routeMove,
+  STALL_MS, acceptsOf, adoptMoves, fuelAmount, fundNodes, sessionWrites, inFlight, markDone, ledgerMoveTags, moveIdOf, movesOf, nextGasStep, paidIn, planMove, readPublished, routeMove,
 } from '../src/gas/client/lanes.mjs';
 
 const L1 = '1'.repeat(43), L2 = '2'.repeat(43), L3 = '3'.repeat(43);
@@ -168,6 +168,51 @@ test('planner: a move in flight is waited on, never doubled', () => {
   const refused = [{ from: L1, to: L3, quantity: P, id: '10', at: 0, stage: 'rejected' }];
   assert.deepEqual(step({ held: held({ [L1]: 5n * P }), gas: gasOf({ w: { [N1]: 100 } }), moves: refused, flow: { sent: [sent] } }),
     { kind: 'failed', move: sent });
+});
+
+// A move whose reply timed out: recorded with its slot and no MoveId. The slot
+// was assigned, so the move IS scheduled; it must be followed, never resent.
+test('a sent move with no id is waited on however old it is, never signed again', () => {
+  const sent = { from: L1, to: L3, quantity: String(P), at: 1e9 - 10 * 60_000, slot: 42 };
+  // Well past UNPUBLISHED_MS and still not published: the plan is to wait, not a second move.
+  assert.deepEqual(step({ held: held({ [L1]: 5n * P }), gas: gasOf({ w: { [N1]: 100 } }), flow: { sent: [sent] } }),
+    { kind: 'wait', stage: 'root', move: sent });
+  // The same on a route it follows hop by hop.
+  const route = [{ from: L1, to: L3, quantity: String(P) }];
+  const s = nextGasStep({ goal: { ledger: L3, amount: P, deposit: null, move: { from: L1 } }, ledgers: LEDGERS,
+    accepts: ACCEPTS, gas: gasOf({ w: { [N1]: 100 } }), held: held({}), moves: [], flow: { route, sent: [sent] }, now: 1e9 });
+  assert.deepEqual(s, { kind: 'wait', stage: 'root', move: sent, hop: 0, of: 1 });
+});
+
+test('an id-less sent move adopts the move its ledger publishes: source, destination, quantity, recency', () => {
+  const sent = [{ from: L1, to: L3, quantity: String(P), at: 1e9, slot: 42 }];
+  const published = [{ from: L1, to: L3, quantity: P, id: '31', at: 1e9 + 5000, stage: 'root' }];
+  assert.equal(adoptMoves({ sent }, published).sent[0].id, '31');
+  // An identical move from long before the signing is not it.
+  const old = [{ from: L1, to: L3, quantity: P, id: '2', at: 1e9 - 10 * 60_000, stage: 'done' }];
+  const flow = { sent };
+  assert.equal(adoptMoves(flow, old), flow);
+  // One another sent entry already claims is not adopted twice.
+  const two = adoptMoves({ sent: [{ ...sent[0], id: '31' }, sent[0]] }, published);
+  assert.equal(two.sent[1].id, undefined);
+  // A different quantity or destination is not it either.
+  assert.equal(adoptMoves(flow, [{ ...published[0], quantity: 2n * P }]), flow);
+  assert.equal(adoptMoves(flow, [{ ...published[0], to: L2 }]), flow);
+});
+
+test('timeout then published: the flow follows the adopted move to done or failed, no duplicate step', () => {
+  const sent = [{ from: L1, to: L3, quantity: String(P), at: 1e9 - 10 * 60_000, slot: 42 }];
+  const pub = (stage) => [{ from: L1, to: L3, quantity: P, id: '31', at: 1e9 - 9 * 60_000, stage }];
+  // On its way: wait on the adopted move, not a second signature.
+  const waiting = step({ held: held({ [L1]: 5n * P }), gas: gasOf({ w: { [N1]: 100 } }), flow: { sent }, moves: pub('credit') });
+  assert.equal(waiting.kind, 'wait');
+  assert.equal(waiting.move.id, '31');
+  // Credited: the goal's deposit is next -- the move is not offered again.
+  assert.equal(step({ held: held({ [L3]: P }), gas: gasOf(), flow: { sent }, moves: pub('done') }).kind, 'deposit');
+  // The root refused it: the flow fails (refunded on the source), it is not resent blindly.
+  const failed = step({ held: held({ [L1]: 5n * P }), gas: gasOf({ w: { [N1]: 100 } }), flow: { sent }, moves: pub('rejected') });
+  assert.equal(failed.kind, 'failed');
+  assert.equal(failed.move.id, '31');
 });
 
 test('planner: a move with no deposit (Move here) is done once it arrives, from the ledger asked for', () => {

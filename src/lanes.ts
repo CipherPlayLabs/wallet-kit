@@ -17,10 +17,10 @@
 import { getWallet } from './ao-wallet';
 import { depositGas, readGasAccount, readGasPrices } from './gas/client/gas.mjs';
 import {
-  acceptsOf, ledgerMoveTags, markDone, moveIdOf, movesOf, nextGasStep, paidIn, readPublished, routeMove,
+  acceptsOf, adoptMoves, ledgerMoveTags, markDone, moveIdOf, movesOf, nextGasStep, paidIn, readPublished, routeMove,
   type Accepts, type FlowState, type GasGoal, type GasStep, type GasView, type MoveStage, type PublishedMove, type SentMove,
 } from './gas/client/lanes.mjs';
-import { sendAndReply } from './gas/client/transport.mjs';
+import { ReplyTimeoutError, readReply, sendAndReply, sendSigned } from './gas/client/transport.mjs';
 import { readHeldAtoms } from './gas/client/token-placement.mjs';
 
 export * from './gas/client/lanes.mjs';
@@ -147,14 +147,47 @@ export function createLanes(options: LanesOptions) {
      * ONE Ledger-Move of `quantity` from ledger `from` to ledger `to`, signed
      * by the wallet and sent to `from`'s own node. Resolves once the ledger has
      * taken it (its MoveId); throws the ledger's own reason when it refuses.
-     * Route first: a destination that does not accept `from` refuses it at the
-     * root, which refunds it.
+     * A reply that never comes is NOT a refusal: the move is scheduled (it has
+     * a slot), so it resolves without an id — record it and follow it, never
+     * sign it again. Route first: a destination that does not accept `from`
+     * refuses it at the root, which refunds it.
      */
     async move({ from, to, quantity, signer }: { from: string; to: string; quantity: bigint; signer?: Signer }): Promise<SentMove & { slot: number }> {
       const l = ledger(from);
       if (!l) throw new Error(`Not a ledger here: ${from}`);
-      const { slot, reply } = await sendAndReply({ node: l.node, process: l.id, tags: ledgerMoveTags({ to, quantity }), signer: signerOf(signer), fetch: f });
-      return { from, to, quantity: quantity.toString(), id: moveIdOf(reply), at: Date.now(), slot };
+      const slot = await sendSigned({ node: l.node, process: l.id, tags: ledgerMoveTags({ to, quantity }), signer: signerOf(signer), fetch: f });
+      const at = Date.now();
+      try {
+        const reply = await readReply(l.node, l.id, slot, { fetch: f });
+        return { from, to, quantity: quantity.toString(), id: moveIdOf(reply), at, slot };
+      } catch (err) {
+        if (!(err instanceof ReplyTimeoutError)) throw err;
+        return { from, to, quantity: quantity.toString(), at, slot };
+      }
+    },
+
+    /**
+     * Fill in the MoveId of any sent move recorded before its reply arrived,
+     * by re-reading its slot. One whose slot now answers a refusal never
+     * moved anything: it is dropped from the flow and named in `refused`.
+     */
+    async resolve(flow: FlowState): Promise<{ flow: FlowState; refused?: { move: SentMove; reason: string } }> {
+      const sent = flow.sent ?? [];
+      if (!sent.some((s) => s.id === undefined && typeof s.slot === 'number')) return { flow };
+      let refused: { move: SentMove; reason: string } | undefined;
+      const next: SentMove[] = [];
+      for (const s of sent) {
+        const l = ledger(s.from);
+        if (s.id !== undefined || typeof s.slot !== 'number' || !l) { next.push(s); continue; }
+        try {
+          const reply = await readReply(l.node, l.id, s.slot, { fetch: f, timeoutMs: 2_000 });
+          next.push({ ...s, id: moveIdOf(reply) });
+        } catch (err) {
+          if (err instanceof ReplyTimeoutError) { next.push(s); continue; }
+          refused = { move: s, reason: err instanceof Error ? err.message : String(err) };
+        }
+      }
+      return { flow: { ...flow, sent: next }, refused };
     },
 
     /** A gas deposit on `node` (to the desk it names, in its pay token), signed by the wallet. */
@@ -180,7 +213,8 @@ export function createLanes(options: LanesOptions) {
       deposit?: (node: string, amount: bigint, forWallets?: string[]) => Promise<unknown>;
     }): Promise<FlowState> {
       if (step.kind === 'move') {
-        const { slot: _slot, ...sent } = await api.move({ from: step.from, to: step.to, quantity: step.quantity, signer });
+        // The slot stays on the entry: it is how an unconfirmed move's id is resolved later.
+        const sent = await api.move({ from: step.from, to: step.to, quantity: step.quantity, signer });
         return { ...flow, sent: [...(flow.sent ?? []), sent] };
       }
       if (step.kind === 'fuel' || step.kind === 'deposit') {
@@ -220,8 +254,13 @@ export function createLanes(options: LanesOptions) {
     }): Promise<{ step: GasStep; flow: FlowState }> {
       for (;;) {
         signal?.throwIfAborted();
+        if ((flow.sent ?? []).some((s) => s.id === undefined)) {
+          const r = await api.resolve(flow);
+          flow = r.flow;
+          if (r.refused) throw new Error(r.refused.reason);
+        }
         const { state, step } = await api.plan({ address, goal, flow });
-        flow = markDone(flow, state.moves);
+        flow = markDone(adoptMoves(flow, state.moves), state.moves);
         onStep?.(step, flow);
         if (step.kind === 'done' || step.kind === 'short' || step.kind === 'failed') return { step, flow };
         if (step.kind === 'move' || step.kind === 'fuel' || step.kind === 'deposit') {
@@ -271,8 +310,13 @@ export function createLanes(options: LanesOptions) {
       const told = new Set<number>();
       for (;;) {
         signal?.throwIfAborted();
+        if ((flow.sent ?? []).some((s) => s.id === undefined)) {
+          const r = await api.resolve(flow);
+          flow = r.flow;
+          if (r.refused) throw new Error(r.refused.reason);
+        }
         const { state, step } = await api.plan({ address: who, goal, flow });
-        flow = markDone(flow, state.moves);
+        flow = markDone(adoptMoves(flow, state.moves), state.moves);
         (flow.sent ?? []).forEach((s, hop) => { if (s.done && !told.has(hop)) { told.add(hop); onStep?.({ hop, of, stage: 'done', move: s }); } });
         if (step.kind === 'done') return { hops: flow.sent ?? [] };
         if (step.kind === 'failed') throw new Error(`The root refused the move; it is back on ${ledger(step.move.from)?.name ?? 'its ledger'}.`);

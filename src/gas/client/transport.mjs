@@ -95,6 +95,19 @@ export function parseReply(text) {
   return value;
 }
 
+/**
+ * `readReply` ran out of time. The message IS scheduled — it has a slot — so
+ * the write happened; only its reply is unread. A caller that treats this as
+ * "nothing was sent" and signs again sends the write twice.
+ */
+export class ReplyTimeoutError extends Error {
+  constructor(slot, detail = '') {
+    super(`No reply for slot ${slot} yet.${detail}`);
+    this.name = 'ReplyTimeoutError';
+    this.slot = slot;
+  }
+}
+
 /** What `process` answered at `slot` on `node`, retried while the node computes it. */
 export async function readReply(node, process, slot, { fetch: fetchImpl = globalThis.fetch, timeoutMs = REPLY_MS } = {}) {
   const until = Date.now() + timeoutMs;
@@ -109,7 +122,7 @@ export async function readReply(node, process, slot, { fetch: fetchImpl = global
     } catch (err) { last = err; }
     await wait(800);
   }
-  throw new Error(`No reply for slot ${slot} yet.${last instanceof Error ? ` ${last.message}` : ''}`);
+  throw new ReplyTimeoutError(slot, last instanceof Error ? ` ${last.message}` : '');
 }
 
 /** `sendSigned`, then its reply. */
