@@ -5,7 +5,8 @@ export type MoveStage = 'root' | 'credit' | 'done' | 'rejected';
 export interface PublishedMove { from: string; to: string; quantity: bigint; id: string; at: number; stage: MoveStage }
 /** A node's gas for a wallet; `noWelcome`: the node refused it a write, so a welcome not yet granted is not counted. */
 export interface GasView { prices: any; account: any; noWelcome?: boolean }
-export interface SentMove { from: string; to: string; quantity: string; id: string; at: number; done?: boolean }
+/** No `id` when the reply timed out: the move is scheduled at `slot`, unconfirmed, and waited on. */
+export interface SentMove { from: string; to: string; quantity: string; id?: string; at: number; slot?: number; done?: boolean }
 /** What a flow already sent; kept between steps (and across a reload). */
 export interface FlowState { route?: Array<{ from: string; to: string; quantity: string }>; sent?: SentMove[]; fuel?: Record<string, { paid: string; at: number; amount?: string }>; deposit?: { paid: string; at: number; amount?: string } | null }
 export interface GasGoal { ledger: string; amount: bigint | string; deposit: { node: string } | null; prefer?: string; move?: { from: string; all?: boolean } }
@@ -45,6 +46,7 @@ export function planMove(args: { held: Record<string, bigint>; to: string; need:
 export function movesOf(args: { address: string; moves?: Record<string, unknown>; root?: unknown; info?: Record<string, { moveCredit?: { floor: number; above: number[] } } | null | undefined> }): PublishedMove[];
 export function inFlight(moves: PublishedMove[]): PublishedMove[];
 export function markDone<T extends FlowState>(flow: T, moves: PublishedMove[]): T;
+export function adoptMoves<T extends FlowState>(flow: T, moves: PublishedMove[]): T;
 export function paidIn(account: unknown, token: string): bigint;
 export function moveIdOf(reply: unknown): string;
 export function ledgerMoveTags(args: { to: string; quantity: bigint | string | number }): Array<{ name: string; value: string }>;

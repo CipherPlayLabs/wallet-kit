@@ -1,7 +1,7 @@
 // Writing to a process's own node (src/gas/client/transport.mjs).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseReply, readReply, sendSigned } from '../src/gas/client/transport.mjs';
+import { ReplyTimeoutError, parseReply, readReply, sendSigned } from '../src/gas/client/transport.mjs';
 
 const PID = 'L'.repeat(43);
 const signer = { signDataItem: async (item) => new TextEncoder().encode(JSON.stringify(item)).buffer };
@@ -44,4 +44,10 @@ test('a slot reply is read through the node envelope', async () => {
   assert.equal(parseReply('<html></html>'), null);
   const fetch = async () => new Response(JSON.stringify({ Action: 'Ledger-Move-Success', MoveId: '9' }), { status: 200 });
   assert.equal((await readReply('https://n', PID, 1, { fetch })).MoveId, '9');
+});
+
+test('a reply that never comes is a ReplyTimeoutError carrying the slot: scheduled, just unread', async () => {
+  const fetch = async () => new Response('', { status: 404 });
+  await assert.rejects(readReply('https://n', PID, 9, { fetch, timeoutMs: 1 }),
+    (err) => err instanceof ReplyTimeoutError && err.name === 'ReplyTimeoutError' && err.slot === 9);
 });

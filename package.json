@@ -1,6 +1,6 @@
 {
   "name": "@paralith/wallet-kit",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "One wallet button for AO and the chains around it: Wander, Gleam, PermawebOS, a browser key, EVM, Solana and Sui, with HyperBEAM gas built in and a menu you can extend.",
   "license": "MIT",
   "type": "module",
