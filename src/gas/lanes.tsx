@@ -10,10 +10,13 @@
  * read, so a reload picks it up and a stalled step is planned around. It only
  * asks the wallet to sign while the gas dialog is open.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { GAS_CHANGED_EVENT, isGasRequired } from './client/gas.mjs';
 import { formatUnits } from './client/gas-view.mjs';
-import { STALL_MS, adoptMoves, freeWrite, inFlight, markDone, nextGasStep, routeMove, type Accepts, type FlowState, type GasGoal, type GasStep, type PublishedMove } from './client/lanes.mjs';
+import {
+  STALL_MS, adoptMoves, freeWrite, inFlight, markApplied, markDone, needLine, needOf, nextGasStep, routeMove,
+  type Accepts, type FlowState, type GasGoal, type GasStep, type NeedOffer, type PeerProtocol, type PublishedMove,
+} from './client/lanes.mjs';
 import { createLanes, type LaneState, type Ledger, type Signer } from '../lanes';
 import { classify, messageOf } from '../errors';
 
@@ -24,6 +27,8 @@ export interface LanesConfig {
   ledgers: Ledger[];
   /** The root whose `bridgeinfo` says which ledger takes moves from which. Absent: every ledger takes every other. */
   root?: { id: string; node: string };
+  /** How peered ledgers settle (see `LanesOptions.peer`). Default 'auto': each destination tells by what it publishes. */
+  peer?: PeerProtocol;
   /** Signs every write; default the connected AO wallet. */
   signer?: () => Signer | null;
 }
@@ -66,7 +71,7 @@ export interface Lanes {
 const IDLE_MS = 30_000;
 const WATCH_MS = 5_000;
 const DONE_MS = 6_000;
-const EMPTY: LaneState = { held: {}, accepts: null, moves: [], gas: {} };
+const EMPTY: LaneState = { held: {}, accepts: null, moves: [], gas: {}, info: {} };
 
 const keyOf = (address: string) => `pwk:gas-flow:${address}`;
 function loadFlow(address: string | null): Flow | null {
@@ -99,7 +104,7 @@ export function useLanes({ config, address, nodes, watch, deposit, noWelcome = {
   // A config written inline is a new object every render: key it by what it names.
   const signer = useRef(config?.signer);
   signer.current = config?.signer;
-  const configKey = config ? JSON.stringify({ ledgers: config.ledgers, root: config.root ?? null }) : '';
+  const configKey = config ? JSON.stringify({ ledgers: config.ledgers, root: config.root ?? null, peer: config.peer ?? 'auto' }) : '';
   const api = useMemo(() => (config ? createLanes({ ...config, signer: () => signer.current?.() ?? null }) : null), [configKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const [state, setState] = useState<LaneState>(EMPTY);
   const [flow, setFlowState] = useState<Flow | null>(null);
@@ -142,17 +147,19 @@ export function useLanes({ config, address, nodes, watch, deposit, noWelcome = {
   }, [api, address, busy, load]);
 
   const ledgers = useMemo(() => config?.ledgers ?? [], [configKey]); // eslint-disable-line react-hooks/exhaustive-deps
-  const plan = useCallback((goal: GasGoal, sent: FlowState = {}) => nextGasStep({ goal, ledgers, flow: sent, ...state, gas }), [ledgers, state, gas]);
+  const via = useMemo(() => (config?.root ? [config.root] : []), [configKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const plan = useCallback((goal: GasGoal, sent: FlowState = {}) => nextGasStep({ goal, ledgers, via, flow: sent, ...state, gas }), [ledgers, via, state, gas]);
   const step = useMemo(() => (flow ? plan(flow.goal, flow.state) : null), [flow, plan]);
 
   // A hop the ledgers show credited stays done in the flow once it leaves their
-  // windows; one sent without an id (its reply timed out) keeps the id its
-  // ledger now publishes for it.
+  // windows (under the high-water protocol the destination's applied mark is
+  // the receipt); one sent without an id (its reply timed out) keeps the id
+  // its ledger now publishes for it.
   useEffect(() => {
     if (!flow) return;
-    const next = markDone(adoptMoves(flow.state, state.moves), state.moves);
+    const next = markApplied(markDone(adoptMoves(flow.state, state.moves), state.moves), state.info, config?.peer);
     if (next !== flow.state) setFlow({ ...flow, state: next });
-  }, [state.moves]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [state.moves, state.info]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A sent move still without an id: re-read its slot; a refusal there means
   // nothing moved, so the entry is dropped and the flow stops with the reason.
@@ -228,7 +235,7 @@ export function useLanes({ config, address, nodes, watch, deposit, noWelcome = {
       const atoms = quantity ?? state.held[from];
       if (flow || !atoms || atoms <= 0n || (state.held[from] ?? 0n) < atoms || !state.accepts) return false;
       // A move follows its own hops, not a balance on `to` that anything else can fill.
-      const route = routeMove({ from, to, quantity: atoms, accepts: state.accepts, lanes: ledgers });
+      const route = routeMove({ from, to, quantity: atoms, accepts: state.accepts, lanes: [...ledgers, ...via] });
       if (!route) return false;
       start({ ledger: to, amount: atoms, deposit: null, move: { from, all: quantity === undefined } }, undefined,
         { route: route.map((h) => ({ from: h.from, to: h.to, quantity: h.quantity.toString() })) });
@@ -333,6 +340,54 @@ export function FlowSteps({ lanes, decimals, symbol }: { lanes: Lanes; decimals:
   );
 }
 
+/** The wallet's lanes as `<WalletKit gas>` reads them, for hooks like `useNeed`. Provided by `Gas`. */
+export const LanesContext = createContext<Lanes | null>(null);
+export const useLanesContext = () => useContext(LanesContext);
+
+/** What `useNeed` answers, from published state as last read. */
+export interface UseNeed {
+  /** null while the balances or the registry are unread. */
+  ok: boolean | null;
+  have: bigint | null;
+  /** What is missing on `at`; 0n when covered. */
+  short: bigint | null;
+  /** The offer as one sentence ("You have 2 PUSD on L1 — move 1.50 to L3"), or what is missing; empty while unread or covered. */
+  text: string;
+  offer: NeedOffer | null;
+  /** Start the offered move; its progress shows in the gas dialog's flow (`FlowSteps`). false when it cannot start (yet). */
+  run(): boolean;
+  /** A flow is already running (run() will refuse a second one). */
+  running: boolean;
+}
+
+/**
+ * Does the connected wallet have `amount` of the gas token on ledger `at`?
+ * Derived from the lanes `<WalletKit gas={{ lanes }}>` already reads —
+ * published balances and the root's registry, never stage state — and
+ * re-answered as they re-read. `run()` starts the offered move through the
+ * kit's own flow, so the gas dialog shows every step and a reload resumes it.
+ */
+export function useNeed({ at, amount, asset }: {
+  at: string | null; amount: bigint | string | number | null;
+  asset?: { symbol?: string; decimals?: number };
+}): UseNeed {
+  const lanes = useLanesContext();
+  const idle: UseNeed = { ok: null, have: null, short: null, text: '', offer: null, run: () => false, running: false };
+  if (!lanes || !at || amount === null || amount === undefined) return idle;
+  const { held, accepts, config } = lanes;
+  if (!accepts || held[at] === undefined) return { ...idle, running: Boolean(lanes.flow) };
+  const unheld = config.root && (held[config.root.id] === null || held[config.root.id] === undefined) ? [config.root.id] : [];
+  const need = needOf({ held, at, amount: BigInt(amount), accepts, unheld });
+  const name = (id: string) => lanes.ledger(id)?.name ?? (config.root && id === config.root.id ? 'the root' : `${id.slice(0, 6)}…`);
+  const text = needLine(need, { held, name, decimals: asset?.decimals ?? 6, symbol: asset?.symbol ?? 'PUSD' });
+  const offer = need.ok ? null : need.offer;
+  return {
+    ok: need.ok, have: need.have, short: need.ok ? 0n : need.short, text, offer,
+    run: () => (offer ? lanes.moveAll(offer.from, at, offer.quantity) : false),
+    running: Boolean(lanes.flow),
+  };
+}
+
 /** The wallet's PUSD on every ledger, with a move to `to` from each other one. */
 export function LanesCard({ lanes, to, decimals, symbol }: { lanes: Lanes; to: string | null; decimals: number; symbol: string }) {
   const coming = incoming(lanes, to);
@@ -342,7 +397,10 @@ export function LanesCard({ lanes, to, decimals, symbol }: { lanes: Lanes; to: s
       {lanes.config.ledgers.map((l) => {
         const atoms = lanes.held[l.id];
         const here = l.id === to;
-        const can = Boolean(!here && to && atoms && atoms > 0n && !lanes.flow && lanes.accepts);
+        // Never offer a move the registry does not accept (nothing leaves L3): the button only shows with a legal route.
+        const legal = Boolean(to && atoms && atoms > 0n && lanes.accepts
+          && routeMove({ from: l.id, to: to!, quantity: atoms, accepts: lanes.accepts, lanes: [...lanes.config.ledgers, ...(lanes.config.root ? [lanes.config.root] : [])] }));
+        const can = Boolean(!here && legal && !lanes.flow);
         return (
           <div className="pwk-gas-row" key={l.id}>
             <span>{l.name}{here ? ' · gas' : ''}</span>

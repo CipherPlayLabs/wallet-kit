@@ -127,23 +127,49 @@ The dialog lists the wallet's balance on each ledger, with Move here on each oth
 
 Each step shows where it stands, and what its signature costs: a desk deposit the node lists as free, or one action on the node it goes to. The flow is saved per wallet and read back from what the ledgers publish, so a reload picks it up. It only asks the wallet to sign while the dialog is open. The kit signs with the connected AO wallet and sends each write to the node that runs its process, so `deposit` is optional too.
 
+No id lives in the kit: every ledger, root, desk and node comes from this config or from what the root publishes (`bridgeinfo`), so a fresh deployment is a config change and nothing else (`test/id-literals.test.mjs` enforces it).
+
 ### `@paralith/wallet-kit/lanes`
 
-The same, without React, for any site that moves the token:
+The same, without React, for any site that moves the token. Layer 1 is the primitives:
 
 ```ts
-import { createLanes } from '@paralith/wallet-kit/lanes';
+import { createLanes, ReplyTimeoutError } from '@paralith/wallet-kit/lanes';
 
 const lanes = createLanes({ ledgers, root });
-await lanes.balances(address);                       // atoms on every ledger
-lanes.route(from, to, quantity, await lanes.accepts()); // the hops
-await lanes.move({ from, to, quantity });            // one Ledger-Move, sent to `from`'s node
+await lanes.balances(address?);                      // atoms on every ledger AND the root, from published state
+await lanes.routes(from, to);                        // the legal hops by the registry alone, or null — never an illegal one
+lanes.route(from, to, quantity, await lanes.accepts()); // the same, with quantities
+await lanes.move({ from, to, quantity });            // one Ledger-Move, sent to `from`'s own node (the safe mover:
+                                                     // a reply that times out keeps its slot; resolve() follows it, never re-signs)
+await lanes.resolve(flow);                           // fill in the MoveId of a timed-out move from its slot
 await lanes.moves(address);                          // every move: root, credit, done or rejected
 await lanes.fund({ address, goal: { ledger: L3, amount, deposit: { node: NODE_3 } } }); // the planner, to the end
 await lanes.fundAll({ address, goals: fundNodes({ nodes, gas, held, amount }).goals }); // every short node
 ```
 
+Layer 2 is one call on top — declare what an action needs, get the one legal move that fills it:
+
+```ts
+const n = await lanes.need({ at: L3, amount: 1_500_000n });
+if (!n.ok) {
+  show(n.text);              // "You have 2 PUSD on L1 — move 1.50 to L3."
+  await n.run?.({ onStep }); // drives the move to the end; no run means get more of the token first
+}
+```
+
+In React, `useNeed({ at, amount })` answers the same from the lanes `<WalletKit gas>` already reads, and its `run()` shows every step in the gas dialog (`FlowSteps`). PUSD first, but shaped for any token: `asset` names the symbol and decimals, and another token's ledgers are another `createLanes`.
+
 `nextGasStep` is the planner as a pure function. `sendSigned`, `readReply` and `sendAndReply` are the transport: sign, schedule on a node, and read the slot's reply.
+
+### The two peer protocols
+
+How a move is settled is read per destination, so one config spans a migration (`peer: 'auto'`, the default):
+
+- **answers** — the root settles each move (`ledgermoves` receipts) and the destination acknowledges a credit window (`laneinfo.moveCredit`).
+- **high-water** — trusted peers credit immediately; there are no answers and no window. The destination publishes `laneinfo.applied[<source>]`, the highest move id it has applied in order, and the source re-sends anything above it until it is passed. The mark is the only receipt: a move is done exactly when the mark covers its id, a re-sent credit changes nothing, and a row the source has trimmed still completes from the mark alone.
+
+Force a reading with `peer: 'answers' | 'highwater'` — forced high-water never assumes a move done while the destination's mark is unread. Either way the 0.4.2 rule stands: a signed move that times out is recorded with its slot and followed; it is never re-signed from scratch.
 
 ## Extending the menu
 

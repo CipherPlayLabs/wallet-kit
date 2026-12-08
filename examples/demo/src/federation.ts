@@ -11,10 +11,11 @@
  * writes on L1's node, so a top-up on L3 has to fuel L2's node, move
  * L2 -> L1 -> L3 (L3 only takes L1), then deposit.
  */
-export const L1 = 'UF5rrQhCR-xRAsHDlCqYzCFAW5t9G0JIUkNNsR0ngVU';
-export const L2 = 'vQyd-HyY0pIEGwunnebgRA0lDWeZYtHaMDdKeV5VNro';
-export const L3 = 'VBK2xRZgmG3UXWimvljkjL6OJJ3iCr7dBRzTLC6vyuU';
-export const ROOT = 'ADMVpQCVrPTdN7oc0WsO31ZwRmBZlRqNp7GClkIvmZY';
+// Pretend ids: the real federation's come from the site's config, never from code.
+export const L1 = 'SIM1'.padEnd(43, '1');
+export const L2 = 'SIM2'.padEnd(43, '2');
+export const L3 = 'SIM3'.padEnd(43, '3');
+export const ROOT = 'SIMROOT'.padEnd(43, '0');
 const HOST: Record<string, string> = { [L1]: 'l1.sim', [L2]: 'l2.sim', [L3]: 'l3.sim' };
 const LEDGER_OF: Record<string, string> = Object.fromEntries(Object.entries(HOST).map(([id, h]) => [h, id]));
 const DESK: Record<string, string> = { [L1]: 'D'.repeat(42) + '1', [L2]: 'D'.repeat(42) + '2', [L3]: 'D'.repeat(42) + '3' };
@@ -28,11 +29,16 @@ const DESK_MS = 7_000;
 const WRITE = 50;
 const P = 1_000_000n;
 
-type Row = { id: string; account: string; destination: string; quantity: string; status: string; at: number };
+type Row = { id: string; account: string; destination: string; quantity: string; status?: string; at: number };
 const held: Record<string, bigint> = { [L1]: 0n, [L2]: 12n * P, [L3]: 0n };
 const moves: Record<string, Row[]> = { [L1]: [], [L2]: [], [L3]: [] };
 const receipts: Array<{ key: string; status: string; creditId?: string }> = [];
 const credit: Record<string, number> = { [L1]: 0, [L2]: 0, [L3]: 0 };
+/** High-water protocol state: each destination's applied mark per source. */
+const applied: Record<string, Record<string, number>> = { [L1]: {}, [L2]: {}, [L3]: {} };
+/** 'answers': the root settles and the destination keeps a window. 'highwater': peers credit immediately and publish `applied`. */
+let peerMode: 'answers' | 'highwater' = 'answers';
+export const setPeerMode = (mode: 'answers' | 'highwater') => { peerMode = mode; };
 /** Gas per node (keyed by its ledger): balance and deposited in atoms, welcome writes left. */
 const gas: Record<string, { balance: number; deposited: number; welcome: number }> = {
   [L1]: { balance: 0, deposited: 0, welcome: 100 }, [L2]: { balance: 0, deposited: 0, welcome: 0 }, [L3]: { balance: 0, deposited: 0, welcome: 0 },
@@ -85,7 +91,18 @@ function schedule(nodeLedger: string, pid: string, item: { tags?: Array<{ name: 
     const to = tag('Destination')!;
     const q = BigInt(tag('Quantity')!);
     if (held[pid] < q) reply = { error: `Insufficient balance: you hold ${held[pid]}` };
-    else {
+    else if (peerMode === 'highwater' && !ACCEPTS[to]?.includes(pid)) {
+      // No answers: a source knows its peers and refuses an illegal move on the spot.
+      reply = { error: `Not a peer of ${to.slice(0, 6)}` };
+    } else if (peerMode === 'highwater') {
+      // Trusted peers credit immediately: no root settle, no window. The destination applies
+      // in order and publishes its mark; the source re-sends anything above it until passed.
+      held[pid] -= q;
+      const id = String(++seq);
+      moves[pid].unshift({ id, account: who, destination: to, quantity: q.toString(), at: Date.now() });
+      setTimeout(() => { held[to] += q; applied[to][pid] = Number(id); }, CREDIT_MS);
+      reply = { Action: 'Ledger-Move-Success', MoveId: id };
+    } else {
       held[pid] -= q;
       const id = String(++seq);
       const row: Row = { id, account: who, destination: to, quantity: q.toString(), status: 'pending', at: Date.now() };
@@ -147,7 +164,11 @@ function answer(url: URL, init?: RequestInit): Response {
   if (!(pid in held)) return new Response('', { status: 404 });
   if (key.startsWith('balances')) return body({ [who]: held[pid].toString() });
   if (key === 'lanemoves') return body(moves[pid]);
-  if (key === 'laneinfo') return body({ moveCredit: { floor: credit[pid], above: [] }, root: ROOT });
+  if (key === 'laneinfo') {
+    return body(peerMode === 'highwater'
+      ? { applied: applied[pid], root: ROOT }
+      : { moveCredit: { floor: credit[pid], above: [] }, root: ROOT });
+  }
   return new Response('', { status: 404 });
 }
 

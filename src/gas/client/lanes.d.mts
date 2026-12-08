@@ -30,7 +30,8 @@ export function freeWrite(prices: unknown, write: { process: string; action: str
 export function canWrite(view: GasView | null | undefined, write: { process: string; action: string; recipient?: string | null; writes?: number }): boolean | undefined;
 export function fuelAmount(prices: unknown, token: string): bigint;
 export function nextGasStep(input: {
-  goal: GasGoal; ledgers: Array<{ id: string; node: string }>; held?: Record<string, bigint | null | undefined>;
+  goal: GasGoal; ledgers: Array<{ id: string; node: string }>; via?: Array<{ id: string; node: string }>;
+  held?: Record<string, bigint | null | undefined>;
   accepts?: Accepts | null; gas?: Record<string, GasView | null | undefined>; moves?: PublishedMove[]; flow?: FlowState;
   now?: number; stallMs?: number; moveWrites?: number;
 }): GasStep;
@@ -43,7 +44,17 @@ export function readPublished(node: string, pid: string, key: string, options?: 
 export function acceptsOf(bridgeinfo: unknown): Accepts | null;
 export function routeMove(args: { from: string; to: string; quantity: bigint | string | number; accepts: Accepts | null; lanes: Array<string | { id: string }> }): Hop[] | null;
 export function planMove(args: { held: Record<string, bigint>; to: string; need: bigint; accepts: Accepts | null }): { from: string; hops: Hop[] } | null;
-export function movesOf(args: { address: string; moves?: Record<string, unknown>; root?: unknown; info?: Record<string, { moveCredit?: { floor: number; above: number[] } } | null | undefined> }): PublishedMove[];
+/** How peered ledgers settle: via root answers and a credit window, or via the destination's applied high-water mark. 'auto' goes by what each destination publishes. */
+export type PeerProtocol = 'auto' | 'answers' | 'highwater';
+/** Each destination's `laneinfo`: a `moveCredit` window (answers protocol) or an `applied` mark per source (high-water protocol). */
+export type LaneInfo = Record<string, { moveCredit?: { floor: number; above: number[] }; applied?: Record<string, number | string> } | null | undefined>;
+export function movesOf(args: { address: string; moves?: Record<string, unknown>; root?: unknown; info?: LaneInfo; peer?: PeerProtocol }): PublishedMove[];
+export function appliedMark(info: LaneInfo | null | undefined, to: string, from: string): number | null;
+export function markApplied<T extends FlowState>(flow: T, info: LaneInfo | null | undefined, peer?: PeerProtocol): T;
+export interface NeedOffer { from: string; to: string; quantity: bigint; hops: Hop[] }
+export type Need = { ok: true; at: string; have: bigint } | { ok: false; at: string; have: bigint; short: bigint; offer: NeedOffer | null };
+export function needOf(args: { held?: Record<string, bigint | string | null | undefined>; at: string; amount: bigint | string | number; accepts?: Accepts | null; unheld?: string[] }): Need;
+export function needLine(need: Need | null | undefined, options?: { held?: Record<string, bigint | string | null | undefined>; name?: (id: string) => string; decimals?: number; symbol?: string }): string;
 export function inFlight(moves: PublishedMove[]): PublishedMove[];
 export function markDone<T extends FlowState>(flow: T, moves: PublishedMove[]): T;
 export function adoptMoves<T extends FlowState>(flow: T, moves: PublishedMove[]): T;
