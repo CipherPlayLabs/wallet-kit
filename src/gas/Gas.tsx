@@ -25,7 +25,7 @@ import { classify, messageOf, short } from '../errors';
 import { useWalletExtension } from '../extensions';
 import { AppLogo, Glyph, themeStyle, useOptionalWallet } from '../ui';
 import { GasMenuContext, useGasMenu, type GasMenu, type GasSummary } from './context';
-import { LanesCard, flowLabel, useLanes, type Lanes, type LanesConfig } from './lanes';
+import { LanesCard, LanesContext, flowLabel, useLanes, type Lanes, type LanesConfig } from './lanes';
 import { createLanes, fundNodes, sessionWrites } from '../lanes';
 
 export { useGasMenu, type GasMenu, type GasSummary } from './context';
@@ -283,6 +283,7 @@ export function Gas({ node: siteNode, nodes: declared, desk, deposit: siteDeposi
 
   return (
     <GasMenuContext.Provider value={address ? menu : null}>
+      <LanesContext.Provider value={lanes}>
       {children}
       {kit && (
         <GasDialog
@@ -296,6 +297,7 @@ export function Gas({ node: siteNode, nodes: declared, desk, deposit: siteDeposi
           sites={sites} reads={reads} read={reads[target]} error={gasRead.error} reload={gasRead.reload}
         />
       )}
+      </LanesContext.Provider>
     </GasMenuContext.Provider>
   );
 }

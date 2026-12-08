@@ -15,6 +15,7 @@
  */
 
 import { gasActions, gasMinShare, inToken, writePrice } from './gas.mjs';
+import { formatUnits } from './gas-view.mjs';
 
 const ADDRESS = /^[A-Za-z0-9_-]{43}$/;
 const HTML = /^\s*(?:<!doctype\s+html|<html|<head|<body)/i;
@@ -95,31 +96,102 @@ export function planMove({ held, to, need, accepts }) {
   return null;
 }
 
+/**
+ * Whether what is held covers `amount` on ledger `at`, and the one legal move
+ * that would make up the difference when it does not. Pure, from published
+ * state as read (`held` in atoms per ledger, `accepts` from the root's
+ * `bridgeinfo`) — never from stage state, so asking again after anything
+ * answers from where things now stand.
+ *
+ * Returns `{ ok: true, at, have }`, or `{ ok: false, at, have, short, offer }`
+ * where `offer` is `{ from, to, quantity, hops }` — the shortfall from the one
+ * ledger that holds it (direct before through another, per `planMove`), moved
+ * only along hops the registry accepts — or null when no single ledger can
+ * (then there is nothing to offer but getting more).
+ */
+export function needOf({ held = {}, at, amount, accepts = null, unheld = [] }) {
+  const want = BigInt(amount);
+  const have = held[at] === undefined || held[at] === null ? 0n : BigInt(held[at]);
+  if (have >= want) return { ok: true, at, have };
+  const short = want - have;
+  // Only ledgers actually read count as sources; `unheld` (the root, say) may carry a hop but never start one.
+  const readable = Object.fromEntries(Object.entries(held)
+    .filter(([id, v]) => v !== null && v !== undefined && !list(unheld).includes(id)));
+  const plan = accepts ? planMove({ held: { ...readable, ...Object.fromEntries(list(unheld).map((id) => [id, 0n])) }, to: at, need: short, accepts }) : null;
+  return { ok: false, at, have, short, offer: plan ? { from: plan.from, to: at, quantity: short, hops: plan.hops } : null };
+}
+
+/**
+ * A `needOf` result as one sentence: "You have 2 PUSD on L1 — move 1.50 to
+ * L3", or what is missing when nothing can be offered. Empty when `ok`.
+ */
+export function needLine(need, { held = {}, name = (id) => String(id).slice(0, 6), decimals = 6, symbol = 'PUSD' } = {}) {
+  if (!need || need.ok) return '';
+  // Money as people read it: whole numbers bare ("2"), cents in pairs ("1.50", "2.25").
+  const fmt = (q) => {
+    const [whole, frac = ''] = formatUnits(BigInt(q), decimals, 2).split('.');
+    const cents = frac.replace(/0+$/, '');
+    return cents ? `${whole}.${cents.padEnd(2, '0')}` : whole;
+  };
+  if (!need.offer) return `You need ${fmt(need.short)} ${symbol} more on ${name(need.at)}.`;
+  const { from, quantity } = need.offer;
+  return `You have ${fmt(held[from] ?? 0n)} ${symbol} on ${name(from)} — move ${fmt(quantity)} to ${name(need.at)}.`;
+}
+
 const list = (v) => (Array.isArray(v) ? v : []);
 const covered = (mark, credit) => Boolean(mark) && (credit <= Number(mark.floor ?? 0)
   || list(mark.above).map(Number).includes(credit));
 
 /**
+ * The high-water mark a destination publishes for moves out of `from`
+ * (`laneinfo.applied[<source>]`: the highest move id it has applied, in
+ * order, so one number covers everything at or under it). -1 when the
+ * destination publishes `applied` but has taken nothing from `from` yet;
+ * null when it does not publish one (it answers through the root instead).
+ */
+export function appliedMark(info, to, from) {
+  const applied = info?.[to]?.applied;
+  if (!applied || typeof applied !== 'object' || Array.isArray(applied)) return null;
+  const n = Number(applied[from]);
+  return Number.isFinite(n) ? n : -1;
+}
+
+/**
  * `address`'s moves as the ledgers and the root publish them, newest first:
  * `{ from, to, quantity, id, at, stage }`, stage being
  *   'root'      locked on the source until the root decides;
- *   'credit'    accepted by the root, not yet credited on the destination;
+ *   'credit'    on its way: accepted but not yet credited (peered ledgers
+ *               skip 'root' and start here — the source credits them
+ *               directly and only the destination's mark ends the trip);
  *   'done'      credited;
  *   'rejected'  refused by the root and refunded on the source.
  * `moves`: each source ledger's `lanemoves`; `root`: the root's
- * `ledgermoves`; `info`: each destination's `laneinfo` (its `moveCredit`).
+ * `ledgermoves`; `info`: each destination's `laneinfo`.
  *
- * Only a credit id the destination's watermark covers is 'done': an accepted
- * receipt whose destination could not be read is still 'credit'. A move the
- * source has already trimmed is read from the root's receipt (it keeps more);
- * one whose receipt has left the root's window while the source still shows
- * it settled reads 'done'.
+ * Two peer protocols, told apart by what the DESTINATION publishes:
+ *   - answers: the root settles each move (`ledgermoves` receipts) and the
+ *     destination acknowledges a window (`laneinfo.moveCredit`).
+ *   - high-water: trusted peers credit immediately; there are no answers and
+ *     no window. The destination publishes `laneinfo.applied[<source>]`, the
+ *     highest move id applied, and the source re-sends anything above it
+ *     until it is passed — so a move is 'done' exactly when the mark covers
+ *     its id, and a re-sent credit changes nothing the kit can see.
+ * `peer` forces one reading: 'auto' (default) goes by `applied`'s presence
+ * per destination; 'highwater' never trusts an answer, so a move whose
+ * destination mark is unread stays 'credit'; 'answers' ignores `applied`.
+ *
+ * Only a credit the destination's own publication covers is 'done': an
+ * accepted receipt (or a mark) that could not be read is still 'credit'. A
+ * move the source has already trimmed is read from the root's receipt where
+ * there is one (it keeps more); under high-water the mark itself is the
+ * receipt (`markApplied`).
  */
-export function movesOf({ address, moves = {}, root = [], info = {} }) {
+export function movesOf({ address, moves = {}, root = [], info = {}, peer = 'auto' }) {
   const receipts = list(root).filter((r) => r && typeof r.key === 'string');
   const byKey = new Map(receipts.map((r) => [r.key, r]));
   const out = [];
   const seen = new Set();
+  const markFor = (to, from) => (peer === 'answers' ? null : appliedMark(info, to, from));
   const stageOf = (receipt, to) => {
     if (receipt.status === 'rejected') return 'rejected';
     if (receipt.status !== 'accepted') return 'root';
@@ -132,8 +204,11 @@ export function movesOf({ address, moves = {}, root = [], info = {} }) {
       if (!row || row.account !== address || typeof row.id !== 'string' || !ADDRESS.test(String(row.destination))) continue;
       seen.add(`${from}|${row.id}`);
       const base = { from, to: row.destination, quantity: BigInt(String(row.quantity ?? '0')), id: row.id, at: Number(row.at ?? 0) };
-      if (row.status === 'pending') { out.push({ ...base, stage: 'root' }); continue; }
       if (row.status === 'rejected') { out.push({ ...base, stage: 'rejected' }); continue; }
+      const mark = markFor(row.destination, from);
+      if (mark !== null) { out.push({ ...base, stage: Number(row.id) <= mark ? 'done' : 'credit' }); continue; }
+      if (peer === 'highwater') { out.push({ ...base, stage: 'credit' }); continue; }
+      if (row.status === 'pending') { out.push({ ...base, stage: 'root' }); continue; }
       const receipt = byKey.get(`${from}|${row.id}`);
       out.push({ ...base, stage: receipt ? stageOf(receipt, row.destination) : 'done' });
     }
@@ -142,8 +217,11 @@ export function movesOf({ address, moves = {}, root = [], info = {} }) {
     if (r.account !== address || seen.has(r.key) || !ADDRESS.test(String(r.source)) || !ADDRESS.test(String(r.destination))) continue;
     const id = String(r.moveId ?? r.key.split('|')[1] ?? '');
     if (!id) continue;
+    const mark = markFor(r.destination, r.source);
+    const stage = mark !== null ? (Number(id) <= mark ? 'done' : 'credit')
+      : peer === 'highwater' ? 'credit' : stageOf(r, r.destination);
     out.push({ from: r.source, to: r.destination, quantity: BigInt(String(r.quantity ?? '0')), id,
-      at: Number(r.at ?? 0) < 1e12 ? Number(r.at ?? 0) * 1000 : Number(r.at), stage: stageOf(r, r.destination) });
+      at: Number(r.at ?? 0) < 1e12 ? Number(r.at ?? 0) * 1000 : Number(r.at), stage });
   }
   return out.sort((a, b) => b.at - a.at);
 }
@@ -153,6 +231,25 @@ export function markDone(flow, moves) {
   const sent = list(flow?.sent);
   if (!sent.some((s) => !s.done && list(moves).some((m) => m.from === s.from && m.id === s.id && m.stage === 'done'))) return flow;
   return { ...flow, sent: sent.map((s) => (s.done || !list(moves).some((m) => m.from === s.from && m.id === s.id && m.stage === 'done') ? s : { ...s, done: true })) };
+}
+
+/**
+ * `flow` with every sent move the destination's applied mark now covers
+ * marked `done`. Under the high-water protocol the mark IS the receipt: it
+ * only grows, a re-sent credit cannot move it back, and it outlives the
+ * source's own `lanemoves` window — so a move the source has trimmed before
+ * it was ever seen done still completes here instead of waiting forever.
+ */
+export function markApplied(flow, info, peer = 'auto') {
+  if (peer === 'answers') return flow;
+  const sent = list(flow?.sent);
+  const passed = (s) => {
+    if (s.done || s.id === undefined) return false;
+    const mark = appliedMark(info, s.to, s.from);
+    return mark !== null && Number(s.id) <= mark;
+  };
+  if (!sent.some(passed)) return flow;
+  return { ...flow, sent: sent.map((s) => (passed(s) ? { ...s, done: true } : s)) };
 }
 
 /**
@@ -240,6 +337,9 @@ const big = (v) => (v === null || v === undefined ? null : BigInt(v));
  *           `amount` from `from` that follows its own hops (`flow.route`);
  *           `all`: whatever `from` holds up to `amount`, less any fuel its node needs
  *   ledgers [{ id, node }]: every ledger of the token, on the node that runs it
+ *   via     [{ id, node }]: ledgers moves may pass THROUGH but never start
+ *           from (the root): a via hop is used only where the registry says
+ *           both ends accept it
  *   held    atoms per ledger id (undefined unread, null unreadable)
  *   accepts the root's graph (acceptsOf)
  *   gas     per node: { prices, account }, null where it charges nothing, undefined unread
@@ -272,13 +372,14 @@ const big = (v) => (v === null || v === undefined ? null : BigInt(v));
  * arrived there.
  */
 export function nextGasStep({
-  goal, ledgers, held = {}, accepts = null, gas = {}, moves = [], flow = {},
+  goal, ledgers, via = [], held = {}, accepts = null, gas = {}, moves = [], flow = {},
   now = Date.now(), stallMs = STALL_MS, moveWrites = 1,
 }) {
   const T = goal.ledger;
   const amount = BigInt(goal.amount);
   const target = goal.deposit?.node ?? null;
-  const nodeOf = (id) => ledgers.find((l) => l.id === id)?.node;
+  const hopLanes = [...ledgers, ...list(via)];
+  const nodeOf = (id) => hopLanes.find((l) => l.id === id)?.node;
   // A sent move whose reply was never read carries no MoveId until the ledger
   // publishes it: adopt those first, so they match like any other.
   const sent = list(adoptMoves(flow, moves).sent);
@@ -353,7 +454,8 @@ export function nextGasStep({
 
   const refused = sent.find((s) => list(moves).some((m) => m.from === s.from && m.id === s.id && m.stage === 'rejected'));
   if (refused) return { kind: 'failed', move: refused };
-  const moving = inFlight(moves).filter((m) => nodeOf(m.to))[0]
+  // Only arrivals on a LANE are waited on: an exit to the root (a bridge redeem, say) changes no lane balance.
+  const moving = inFlight(moves).filter((m) => ledgers.some((l) => l.id === m.to))[0]
     ?? sent.find((s) => !s.done && !list(moves).some((m) => m.from === s.from && m.id === s.id)
       && (s.id === undefined || now - Number(s.at) < UNPUBLISHED_MS));
   if (moving) return { kind: 'wait', stage: moving.stage ?? 'root', move: moving };
@@ -379,7 +481,7 @@ export function nextGasStep({
   let stalled = null;
   let unread = false;
   for (const S of sources) {
-    const route = routeMove({ from: S, to: T, quantity: need, accepts, lanes: ledgers });
+    const route = routeMove({ from: S, to: T, quantity: need, accepts, lanes: hopLanes });
     if (!route) continue;
     // Each hop is signed where the money will then be, so what leaves S must
     // also carry the fuel the later hops' nodes will take: an arrival that
